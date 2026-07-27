@@ -11,7 +11,7 @@ from http.client import RemoteDisconnected
 import urllib.error
 import urllib.request
 
-from ..model_types import ModelRequest, ModelResponse
+from ..model_types import ModelCapabilities, ModelRequest, ModelResponse
 from .accumulator import ResponseAccumulator
 from .events import (
     KeepAlive,
@@ -20,6 +20,9 @@ from .events import (
     ResponseStarted,
     TextCompleted,
     TextDelta,
+    ToolArgumentsDelta,
+    ToolCallCompleted,
+    ToolCallStarted,
     UnknownEvent,
     UsageUpdated,
 )
@@ -29,6 +32,8 @@ OPENAI_COMPATIBLE_USER_AGENT = "pico/0.1"
 
 
 class FakeModelClient:
+    capabilities = ModelCapabilities(streaming=True)
+    supports_native_tools = False
     def __init__(self, outputs):
         self.outputs = list(outputs)
         self.prompts = []
@@ -54,6 +59,9 @@ class FakeModelClient:
             yield ResponseStarted(output.response_id)
             if output.text:
                 yield TextCompleted(output.text)
+            for call in output.tool_calls:
+                yield ToolCallStarted(call.call_id, call.name)
+                yield ToolCallCompleted(call.call_id, call.name, json.dumps(call.arguments))
             yield UsageUpdated(
                 input_tokens=output.usage.input_tokens,
                 output_tokens=output.usage.output_tokens,
@@ -88,6 +96,8 @@ class FakeModelClient:
 
 
 class OllamaModelClient:
+    capabilities = ModelCapabilities()
+    supports_native_tools = False
     def __init__(self, model, host, temperature, top_p, timeout):
         self.model = model
         self.host = host.rstrip("/")
@@ -337,6 +347,29 @@ def _openai_sse_frame_events(frame):
             int(event.get("output_index") or 0),
             int(event.get("content_index") or 0),
         )
+    elif event_type == "response.output_item.added":
+        item = event.get("item") or {}
+        if item.get("type") == "function_call":
+            yield ToolCallStarted(
+                str(item.get("call_id") or item.get("id") or ""),
+                str(item.get("name") or ""),
+                int(event.get("output_index") or 0),
+            )
+        else:
+            yield UnknownEvent(str(event_type), event)
+    elif event_type == "response.function_call_arguments.delta":
+        yield ToolArgumentsDelta(
+            str(event.get("call_id") or event.get("item_id") or ""),
+            str(event.get("delta") or ""),
+            int(event.get("output_index") or 0),
+        )
+    elif event_type == "response.function_call_arguments.done":
+        yield ToolCallCompleted(
+            str(event.get("call_id") or event.get("item_id") or ""),
+            str(event.get("name") or ""),
+            str(event.get("arguments") or "{}"),
+            int(event.get("output_index") or 0),
+        )
     elif event_type == "response.completed":
         response = event.get("response") or {}
         usage = _extract_usage_cache_details(response)
@@ -361,6 +394,8 @@ def _openai_sse_frame_events(frame):
 
 
 class OpenAICompatibleModelClient:
+    capabilities = ModelCapabilities(streaming=True, native_tools=True, structured_output=True, prompt_cache=True)
+    supports_native_tools = True
     def __init__(self, model, base_url, api_key, temperature, timeout):
         self.model = model
         self.base_url = _normalize_versioned_base_url(base_url)
@@ -556,6 +591,17 @@ class OpenAICompatibleModelClient:
             payload["prompt_cache_key"] = request.prompt_cache_key
         if self.supports_prompt_cache and request.prompt_cache_retention:
             payload["prompt_cache_retention"] = request.prompt_cache_retention
+        if request.tools:
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                    "strict": True,
+                }
+                for tool in request.tools
+            ]
         return payload
 
 
@@ -569,6 +615,8 @@ def _extract_anthropic_text(data):
 
 
 class AnthropicCompatibleModelClient:
+    capabilities = ModelCapabilities()
+    supports_native_tools = False
     def __init__(self, model, base_url, api_key, temperature, timeout):
         self.model = model
         self.base_url = _normalize_versioned_base_url(base_url)

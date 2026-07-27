@@ -51,20 +51,37 @@ def tool_signature(tools):
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def build_prompt_prefix(workspace, tools, built_at=None):
+def build_prompt_prefix(workspace, tools, built_at=None, native_tools=False):
     tool_lines = []
     for name, tool in tools.items():
         fields = ", ".join(f"{key}: {value}" for key, value in tool["schema"].items())
         risk = "approval required" if tool["risky"] else "safe"
         tool_lines.append(f"- {name}({fields}) [{risk}] {tool['description']}")
     tool_text = "\n".join(tool_lines)
-    examples = [
-        str(_tool_value(tool, "example", ""))
-        for tool in tools.values()
-        if str(_tool_value(tool, "example", "")).strip()
-    ]
-    examples.append("<final>Done.</final>")
-    examples = "\n".join(examples)
+    if native_tools:
+        examples = "<final>Done.</final>"
+        protocol_rules = """
+        - Use the provider-native function tools for workspace actions.
+        - Do not emit textual <tool> blocks when native tools are available.
+        - Return a final answer as one complete <final>...</final> block.
+        """.strip()
+    else:
+        examples = [
+            str(_tool_value(tool, "example", ""))
+            for tool in tools.values()
+            if str(_tool_value(tool, "example", "")).strip()
+        ]
+        examples.append("<final>Done.</final>")
+        examples = "\n".join(examples)
+        protocol_rules = """
+        - Return exactly one <tool>...</tool> or one <final>...</final>.
+        - Tool calls must look like:
+          <tool>{"name":"tool_name","args":{...}}</tool>
+        - For write_file and patch_file with multi-line text, prefer XML style:
+          <tool name="write_file" path="file.py"><content>...</content></tool>
+        - Final answers must look like:
+          <final>your answer</final>
+        """.strip()
     # prefix 可以理解成 agent 的“工作手册”：
     # 它是谁、工具怎么调用、当前仓库是什么状态，都写在这里。
     text = textwrap.dedent(
@@ -73,13 +90,7 @@ def build_prompt_prefix(workspace, tools, built_at=None):
 
         Rules:
         - Use tools instead of guessing about the workspace.
-        - Return exactly one <tool>...</tool> or one <final>...</final>.
-        - Tool calls must look like:
-          <tool>{{"name":"tool_name","args":{{...}}}}</tool>
-        - For write_file and patch_file with multi-line text, prefer XML style:
-          <tool name="write_file" path="file.py"><content>...</content></tool>
-        - Final answers must look like:
-          <final>your answer</final>
+        {protocol_rules}
         - Never invent tool results.
         - Keep answers concise and concrete.
         - If the user asks you to create or update a specific file and the path is clear, use write_file or patch_file instead of repeatedly listing files.

@@ -42,10 +42,37 @@ class ToolExecutor:
     def __init__(self, agent):
         self.agent = agent
 
-    def execute(self, name, args):
+    def execute(self, name, args, *, call_id=None, response_id=None):
         agent = self.agent
+        journal = getattr(agent, "tool_call_journal", None)
+        if journal is not None:
+            existing = journal.get(response_id, call_id)
+            if existing is not None:
+                metadata = dict(existing.get("metadata") or {})
+                metadata.update({
+                    "idempotent_replay": True,
+                    "call_id": call_id,
+                    "response_id": response_id,
+                })
+                return ToolExecutionResult(content=str(existing.get("content", "")), metadata=metadata)
+
+        def finish(result):
+            metadata = dict(result.metadata or {})
+            if call_id:
+                metadata.update({"call_id": call_id, "response_id": response_id, "idempotent_replay": False})
+                result = ToolExecutionResult(result.content, metadata)
+            if journal is not None:
+                journal.store(
+                    response_id,
+                    call_id,
+                    name=name,
+                    args=dict(args or {}),
+                    content=result.content,
+                    metadata=dict(result.metadata or {}),
+                )
+            return result
         if agent.allowed_tools is not None and name not in agent.allowed_tools:
-            return ToolExecutionResult(
+            return finish(ToolExecutionResult(
                 content=f"error: tool '{name}' is not allowed in this run",
                 metadata=_metadata(
                     "rejected",
@@ -53,11 +80,11 @@ class ToolExecutor:
                     risk_level="high",
                     read_only=False,
                 ),
-            )
+            ))
 
         tool = agent.tools.get(name)
         if tool is None:
-            return ToolExecutionResult(
+            return finish(ToolExecutionResult(
                 content=f"error: unknown tool '{name}'",
                 metadata=_metadata(
                     "rejected",
@@ -65,7 +92,7 @@ class ToolExecutor:
                     risk_level="high",
                     read_only=False,
                 ),
-            )
+            ))
 
         try:
             args = agent.validate_tool(name, args)
@@ -75,7 +102,7 @@ class ToolExecutor:
             if example:
                 message += f"\nexample: {example}"
             security_event_type = "path_escape" if "path escapes workspace" in str(exc) else ""
-            return ToolExecutionResult(
+            return finish(ToolExecutionResult(
                 content=message,
                 metadata=_metadata(
                     "rejected",
@@ -84,10 +111,10 @@ class ToolExecutor:
                     risk_level="high" if tool["risky"] else "low",
                     read_only=not tool["risky"],
                 ),
-            )
+            ))
 
         if agent.repeated_tool_call(name, args):
-            return ToolExecutionResult(
+            return finish(ToolExecutionResult(
                 content=f"error: repeated identical tool call for {name}; choose a different tool or return a final answer",
                 metadata=_metadata(
                     "rejected",
@@ -95,10 +122,10 @@ class ToolExecutor:
                     risk_level="high" if tool["risky"] else "low",
                     read_only=not tool["risky"],
                 ),
-            )
+            ))
 
         if tool["risky"] and not agent.approve(name, args):
-            return ToolExecutionResult(
+            return finish(ToolExecutionResult(
                 content=f"error: approval denied for {name}",
                 metadata=_metadata(
                     "rejected",
@@ -107,7 +134,7 @@ class ToolExecutor:
                     risk_level="high",
                     read_only=False,
                 ),
-            )
+            ))
 
         before_snapshot = agent.capture_workspace_snapshot() if tool["risky"] else {}
         after_snapshot = before_snapshot
@@ -139,7 +166,7 @@ class ToolExecutor:
                 diff_summary=diff_summary,
             )
             agent.record_process_note_for_tool(name, metadata)
-            return ToolExecutionResult(content=content, metadata=metadata)
+            return finish(ToolExecutionResult(content=content, metadata=metadata))
         except Exception as exc:
             after_snapshot = agent.capture_workspace_snapshot() if tool["risky"] else before_snapshot
             affected_paths, diff_summary = agent.diff_workspace_snapshots(before_snapshot, after_snapshot)
@@ -157,4 +184,4 @@ class ToolExecutor:
                 diff_summary=diff_summary,
             )
             agent.record_process_note_for_tool(name, metadata)
-            return ToolExecutionResult(content=f"error: tool {name} failed: {exc}", metadata=metadata)
+            return finish(ToolExecutionResult(content=f"error: tool {name} failed: {exc}", metadata=metadata))

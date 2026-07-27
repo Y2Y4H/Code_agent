@@ -24,6 +24,7 @@ from .session_store import SessionStore
 from .tool_context import ToolContext
 from .tool_executor import ToolExecutor
 from .decisions import AgentDecisionParser
+from .tool_journal import ToolCallJournal
 from . import tools as toolkit
 from .workspace import IGNORED_PATH_NAMES, MAX_HISTORY, WorkspaceContext, clip, now
 
@@ -112,6 +113,7 @@ class Pico:
         self.session_path = self.session_store.save(self.session)
         self.current_task_state = None
         self.current_run_dir = None
+        self.tool_call_journal = None
         self.last_prompt_metadata = {}
         self.last_completion_metadata = {}
         self.last_durable_promotions = []
@@ -208,7 +210,11 @@ class Pico:
         return tool_signature(self.tools)
 
     def build_prefix(self):
-        return build_prompt_prefix(workspace=self.workspace, tools=self.tools)
+        return build_prompt_prefix(
+            workspace=self.workspace,
+            tools=self.tools,
+            native_tools=bool(getattr(self.model_client, "supports_native_tools", False)),
+        )
 
     def _apply_prefix_state(self, prefix_state):
         self.prefix_state = prefix_state
@@ -508,8 +514,8 @@ class Pico:
 
         return AgentLoop(self).run(user_message)
 
-    def execute_tool(self, name, args):
-        result = self.tool_executor.execute(name, args)
+    def execute_tool(self, name, args, *, call_id=None, response_id=None):
+        result = self.tool_executor.execute(name, args, call_id=call_id, response_id=response_id)
         self._last_tool_result_metadata = dict(result.metadata)
         return result
 
@@ -535,13 +541,24 @@ class Pico:
         return self.execute_tool(name, args).content
 
     def repeated_tool_call(self, name, args):
-        # agent 很常见的一种坏循环，是在没有新信息的情况下反复发起同一调用。
-        # 这里提前挡掉最简单的这种循环。
+        # Compare canonical schema-normalized arguments so `{}` and `{"path": "."}`
+        # represent the same call after defaults are applied.
         tool_events = [item for item in self.session["history"] if item["role"] == "tool"]
         if len(tool_events) < 2:
             return False
+        tool = self.tools.get(name)
+
+        def canonical(value):
+            if tool is None or not hasattr(tool, "validate_arguments"):
+                return value
+            try:
+                return tool.validate_arguments(value)
+            except Exception:
+                return value
+
+        current = canonical(args)
         recent = tool_events[-2:]
-        return all(item["name"] == name and item["args"] == args for item in recent)
+        return all(item["name"] == name and canonical(item["args"]) == current for item in recent)
 
     @staticmethod
     def new_task_id():
