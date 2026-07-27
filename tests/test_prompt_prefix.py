@@ -36,3 +36,28 @@ def test_build_prompt_prefix_renders_tools_and_workspace_metadata(tmp_path):
     assert prefix.workspace_fingerprint == workspace.fingerprint()
     assert prefix.tool_signature == tool_signature(tools)
     assert prefix.built_at == "2026-06-02T00:00:00+08:00"
+
+
+def test_tool_signature_changes_when_machine_schema_constraints_change():
+    base = {
+        "read": {
+            "parameters": {
+                "type": "object",
+                "properties": {"limit": {"type": "integer", "maximum": 10}},
+            },
+            "schema": {"limit": "int"},
+            "risky": False,
+            "description": "read",
+        }
+    }
+    changed = {
+        "read": {
+            **base["read"],
+            "parameters": {
+                "type": "object",
+                "properties": {"limit": {"type": "integer", "maximum": 20}},
+            },
+        }
+    }
+
+    assert tool_signature(base) != tool_signature(changed)

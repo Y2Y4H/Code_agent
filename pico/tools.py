@@ -1,155 +1,254 @@
-"""工具定义与执行辅助逻辑。
+"""工具定义、结构化参数校验与执行辅助逻辑。
 
-可以把这个文件看成 agent 的能力白名单：模型能申请哪些动作、这些动作
-如何做参数校验，以及最终如何执行，都是在这里定义的。
+Pico 保持显式注册表，但把描述、JSON Schema、示例、风险等级和 runner
+收敛到一个 ``ToolDefinition``。Provider、Prompt 和 ToolExecutor 因而共享同一
+事实源，同时仍然保持标准库零依赖。
 """
 
+from dataclasses import dataclass, replace
+from functools import partial
 import shutil
 import subprocess
 import textwrap
-from functools import partial
+from typing import Any, Callable, Mapping
 
 from .workspace import IGNORED_PATH_NAMES
 
-BASE_TOOL_SPECS = {
-    "list_files": {
-        "schema": {"path": "str='.'"},
-        "risky": False,
-        "description": "List files in the workspace.",
-    },
-    "read_file": {
-        "schema": {"path": "str", "start": "int=1", "end": "int=200"},
-        "risky": False,
-        "description": "Read a UTF-8 file by line range.",
-    },
-    "search": {
-        "schema": {"pattern": "str", "path": "str='.'"},
-        "risky": False,
-        "description": "Search the workspace with rg or a simple fallback.",
-    },
-    "run_shell": {
-        "schema": {"command": "str", "timeout": "int=20"},
-        "risky": True,
-        "description": "Run a shell command in the repo root.",
-    },
-    "write_file": {
-        "schema": {"path": "str", "content": "str"},
-        "risky": True,
-        "description": "Write a text file.",
-    },
-    "patch_file": {
-        "schema": {"path": "str", "old_text": "str", "new_text": "str"},
-        "risky": True,
-        "description": "Replace one exact text block in a file.",
-    },
-}
 
-DELEGATE_TOOL_SPEC = {
-    "schema": {"task": "str", "max_steps": "int=3"},
-    "risky": False,
-    "description": "Ask a bounded read-only child agent to investigate.",
-}
+JsonSchema = dict[str, Any]
+ToolRunner = Callable[[dict[str, Any]], str]
+UnboundToolRunner = Callable[[Any, dict[str, Any]], str]
+
+
+@dataclass(frozen=True)
+class ToolDefinition:
+    """A provider-neutral, auditable tool definition.
+
+    ``parameters`` is a deliberately small JSON-Schema subset.  Keeping it as JSON
+    Schema means the same object can be rendered in prompts, sent to native tool APIs,
+    and enforced by the runtime.
+    """
+
+    name: str
+    description: str
+    parameters: JsonSchema
+    risky: bool
+    runner: Callable[..., str]
+    example: str = ""
+    display_schema: Mapping[str, str] | None = None
+
+    def bind(self, context) -> "ToolDefinition":
+        return replace(self, runner=partial(self.runner, context))
+
+    def validate_arguments(self, args: Mapping[str, Any] | None) -> dict[str, Any]:
+        return validate_json_arguments(self.parameters, args)
+
+    # Backward-compatible dictionary access while callers migrate to attributes.
+    def __getitem__(self, key: str):
+        if key == "schema":
+            return dict(self.display_schema or _display_schema(self.parameters))
+        if key == "run":
+            return self.runner
+        return getattr(self, key)
+
+
+def _display_schema(schema: JsonSchema) -> dict[str, str]:
+    properties = schema.get("properties") or {}
+    required = set(schema.get("required") or [])
+    result: dict[str, str] = {}
+    for name, prop in properties.items():
+        type_name = str(prop.get("type", "any"))
+        if name not in required and "default" in prop:
+            default = repr(prop["default"])
+            result[name] = f"{type_name}={default}"
+        elif name not in required:
+            result[name] = f"{type_name}?"
+        else:
+            result[name] = type_name
+    return result
+
+
+def _type_matches(value: Any, expected: str) -> bool:
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "array":
+        return isinstance(value, list)
+    return True
+
+
+def validate_json_arguments(schema: JsonSchema, args: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Validate the JSON-Schema subset used by Pico and apply defaults.
+
+    Runtime-dependent checks (workspace paths, file existence, unique patch match) stay
+    in ``validate_tool``.  This function only handles shape, type and scalar bounds.
+    """
+
+    if args is None:
+        raw: dict[str, Any] = {}
+    elif isinstance(args, Mapping):
+        raw = dict(args)
+    else:
+        raise ValueError("tool arguments must be a JSON object")
+
+    properties = schema.get("properties") or {}
+    required = schema.get("required") or []
+
+    for name in required:
+        if name not in raw:
+            # Preserve Pico's historical, concise missing-key error text.
+            raise KeyError(name)
+
+    if schema.get("additionalProperties") is False:
+        unknown = sorted(set(raw) - set(properties))
+        if unknown:
+            raise ValueError(f"unexpected argument(s): {', '.join(unknown)}")
+
+    normalized: dict[str, Any] = {}
+    for name, prop in properties.items():
+        if name in raw:
+            value = raw[name]
+        elif "default" in prop:
+            value = prop["default"]
+        else:
+            continue
+
+        expected = prop.get("type")
+        if expected and not _type_matches(value, expected):
+            raise ValueError(f"{name} must be {expected}")
+        if isinstance(value, str):
+            min_length = prop.get("minLength")
+            if min_length is not None and len(value) < int(min_length):
+                raise ValueError(f"{name} must not be empty")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if "minimum" in prop and value < prop["minimum"]:
+                raise ValueError(f"{name} must be >= {prop['minimum']}")
+            if "maximum" in prop and value > prop["maximum"]:
+                raise ValueError(f"{name} must be <= {prop['maximum']}")
+        normalized[name] = value
+
+    return normalized
+
+
+def _object_schema(properties: dict[str, JsonSchema], required=()) -> JsonSchema:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(required),
+        "additionalProperties": False,
+    }
+
+
+TOOL_DEFINITIONS: dict[str, ToolDefinition] = {}
+
+
+def _define(
+    name: str,
+    *,
+    description: str,
+    parameters: JsonSchema,
+    risky: bool,
+    runner: UnboundToolRunner,
+    example: str,
+    display_schema: Mapping[str, str],
+) -> ToolDefinition:
+    definition = ToolDefinition(
+        name=name,
+        description=description,
+        parameters=parameters,
+        risky=risky,
+        runner=runner,
+        example=example,
+        display_schema=display_schema,
+    )
+    TOOL_DEFINITIONS[name] = definition
+    return definition
 
 
 def legal_tool_names():
-    return set(BASE_TOOL_SPECS) | {"delegate"}
-
-TOOL_EXAMPLES = {
-    "list_files": '<tool>{"name":"list_files","args":{"path":"."}}</tool>',
-    "read_file": '<tool>{"name":"read_file","args":{"path":"README.md","start":1,"end":80}}</tool>',
-    "search": '<tool>{"name":"search","args":{"pattern":"binary_search","path":"."}}</tool>',
-    "run_shell": '<tool>{"name":"run_shell","args":{"command":"uv run --with pytest python -m pytest -q","timeout":20}}</tool>',
-    "write_file": '<tool name="write_file" path="binary_search.py"><content>def binary_search(nums, target):\n    return -1\n</content></tool>',
-    "patch_file": '<tool name="patch_file" path="binary_search.py"><old_text>return -1</old_text><new_text>return mid</new_text></tool>',
-    "delegate": '<tool>{"name":"delegate","args":{"task":"inspect README.md","max_steps":3}}</tool>',
-}
+    return set(TOOL_DEFINITIONS)
 
 
 def build_tool_registry(context):
-    # 工具不是动态发现的，而是显式注册的。
-    # 这样模型看到的是一个有边界、可审计的动作集合。
     tools = {
-        name: {**spec, "run": partial(_TOOL_RUNNERS[name], context)}
-        for name, spec in BASE_TOOL_SPECS.items()
+        name: definition.bind(context)
+        for name, definition in TOOL_DEFINITIONS.items()
+        if name != "delegate"
     }
-    # 子 agent 是刻意做成受限能力的：一旦深度耗尽，
-    # 就连 delegate 这个工具都不再暴露给模型。
     if context.depth < context.max_depth:
-        tools["delegate"] = {**DELEGATE_TOOL_SPEC, "run": partial(tool_delegate, context)}
+        tools["delegate"] = TOOL_DEFINITIONS["delegate"].bind(context)
     return tools
 
 
 def tool_example(name):
-    return TOOL_EXAMPLES.get(name, "")
+    definition = TOOL_DEFINITIONS.get(name)
+    return definition.example if definition else ""
 
 
 def validate_tool(context, name, args):
-    args = args or {}
+    definition = TOOL_DEFINITIONS.get(name)
+    if definition is None:
+        raise ValueError(f"unknown tool '{name}'")
+    args = definition.validate_arguments(args)
 
     if name == "list_files":
-        path = context.path(args.get("path", "."))
+        path = context.path(args["path"])
         if not path.is_dir():
             raise ValueError("path is not a directory")
-        return
+        return args
 
     if name == "read_file":
         path = context.path(args["path"])
         if not path.is_file():
             raise ValueError("path is not a file")
-        start = int(args.get("start", 1))
-        end = int(args.get("end", 200))
-        if start < 1 or end < start:
+        if args["end"] < args["start"]:
             raise ValueError("invalid line range")
-        return
+        return args
 
     if name == "search":
-        pattern = str(args.get("pattern", "")).strip()
-        if not pattern:
+        if not args["pattern"].strip():
             raise ValueError("pattern must not be empty")
-        context.path(args.get("path", "."))
-        return
+        context.path(args["path"])
+        return args
 
     if name == "run_shell":
-        command = str(args.get("command", "")).strip()
-        if not command:
+        if not args["command"].strip():
             raise ValueError("command must not be empty")
-        timeout = int(args.get("timeout", 20))
-        if timeout < 1 or timeout > 120:
-            raise ValueError("timeout must be in [1, 120]")
-        return
+        return args
 
     if name == "write_file":
         path = context.path(args["path"])
         if path.exists() and path.is_dir():
             raise ValueError("path is a directory")
-        if "content" not in args:
-            raise ValueError("missing content")
-        return
+        return args
 
     if name == "patch_file":
-        # patch_file 故意做得很严格：old_text 必须精确命中且只能出现一次，
-        # 这样修改行为才是确定的，失败原因也更容易解释。
         path = context.path(args["path"])
         if not path.is_file():
             raise ValueError("path is not a file")
-        old_text = str(args.get("old_text", ""))
-        if not old_text:
+        if not args["old_text"]:
             raise ValueError("old_text must not be empty")
-        if "new_text" not in args:
-            raise ValueError("missing new_text")
         text = path.read_text(encoding="utf-8")
-        count = text.count(old_text)
+        count = text.count(args["old_text"])
         if count != 1:
             raise ValueError(f"old_text must occur exactly once, found {count}")
-        return
+        return args
 
     if name == "delegate":
-        task = str(args.get("task", "")).strip()
-        if not task:
+        if not args["task"].strip():
             raise ValueError("task must not be empty")
         if context.depth >= context.max_depth:
             raise ValueError("delegate depth exceeded")
-        return
+        return args
+
+    return args
 
 
 def tool_list_files(context, args):
@@ -187,7 +286,6 @@ def tool_search(context, args):
     path = context.path(args.get("path", "."))
 
     if shutil.which("rg"):
-        # 优先用 rg，因为搜索会非常频繁，搜索延迟会直接影响 agent 控制循环。
         result = subprocess.run(
             ["rg", "-n", "--smart-case", "--max-count", "200", pattern, str(path)],
             cwd=context.root,
@@ -224,8 +322,6 @@ def tool_run_shell(context, args):
         capture_output=True,
         text=True,
         timeout=timeout,
-        # 这里传入的是过滤后的环境变量，而不是直接继承整个父 shell 环境，
-        # 目的是减少敏感信息被意外带进命令执行环境的风险。
         env=context.shell_env(),
     )
     return textwrap.dedent(
@@ -273,11 +369,109 @@ def tool_delegate(context, args):
     return context.spawn_delegate(args)
 
 
-_TOOL_RUNNERS = {
-    "list_files": tool_list_files,
-    "read_file": tool_read_file,
-    "search": tool_search,
-    "run_shell": tool_run_shell,
-    "write_file": tool_write_file,
-    "patch_file": tool_patch_file,
-}
+_define(
+    "list_files",
+    description="List files in the workspace.",
+    parameters=_object_schema({"path": {"type": "string", "default": "."}}),
+    risky=False,
+    runner=tool_list_files,
+    example='<tool>{"name":"list_files","args":{"path":"."}}</tool>',
+    display_schema={"path": "str='.'"},
+)
+_define(
+    "read_file",
+    description="Read a UTF-8 file by line range.",
+    parameters=_object_schema(
+        {
+            "path": {"type": "string", "minLength": 1},
+            "start": {"type": "integer", "minimum": 1, "default": 1},
+            "end": {"type": "integer", "minimum": 1, "default": 200},
+        },
+        required=("path",),
+    ),
+    risky=False,
+    runner=tool_read_file,
+    example='<tool>{"name":"read_file","args":{"path":"README.md","start":1,"end":80}}</tool>',
+    display_schema={"path": "str", "start": "int=1", "end": "int=200"},
+)
+_define(
+    "search",
+    description="Search the workspace with rg or a simple fallback.",
+    parameters=_object_schema(
+        {
+            "pattern": {"type": "string", "minLength": 1},
+            "path": {"type": "string", "default": "."},
+        },
+        required=("pattern",),
+    ),
+    risky=False,
+    runner=tool_search,
+    example='<tool>{"name":"search","args":{"pattern":"binary_search","path":"."}}</tool>',
+    display_schema={"pattern": "str", "path": "str='.'"},
+)
+_define(
+    "run_shell",
+    description="Run a shell command in the repo root.",
+    parameters=_object_schema(
+        {
+            "command": {"type": "string", "minLength": 1},
+            "timeout": {"type": "integer", "minimum": 1, "maximum": 120, "default": 20},
+        },
+        required=("command",),
+    ),
+    risky=True,
+    runner=tool_run_shell,
+    example='<tool>{"name":"run_shell","args":{"command":"python -m pytest -q","timeout":20}}</tool>',
+    display_schema={"command": "str", "timeout": "int=20"},
+)
+_define(
+    "write_file",
+    description="Write a text file.",
+    parameters=_object_schema(
+        {
+            "path": {"type": "string", "minLength": 1},
+            "content": {"type": "string"},
+        },
+        required=("path", "content"),
+    ),
+    risky=True,
+    runner=tool_write_file,
+    example='<tool name="write_file" path="binary_search.py"><content>def binary_search(nums, target):\n    return -1\n</content></tool>',
+    display_schema={"path": "str", "content": "str"},
+)
+_define(
+    "patch_file",
+    description="Replace one exact text block in a file.",
+    parameters=_object_schema(
+        {
+            "path": {"type": "string", "minLength": 1},
+            "old_text": {"type": "string", "minLength": 1},
+            "new_text": {"type": "string"},
+        },
+        required=("path", "old_text", "new_text"),
+    ),
+    risky=True,
+    runner=tool_patch_file,
+    example='<tool name="patch_file" path="binary_search.py"><old_text>return -1</old_text><new_text>return mid</new_text></tool>',
+    display_schema={"path": "str", "old_text": "str", "new_text": "str"},
+)
+_define(
+    "delegate",
+    description="Ask a bounded read-only child agent to investigate.",
+    parameters=_object_schema(
+        {
+            "task": {"type": "string", "minLength": 1},
+            "max_steps": {"type": "integer", "minimum": 1, "maximum": 20, "default": 3},
+        },
+        required=("task",),
+    ),
+    risky=False,
+    runner=tool_delegate,
+    example='<tool>{"name":"delegate","args":{"task":"inspect README.md","max_steps":3}}</tool>',
+    display_schema={"task": "str", "max_steps": "int=3"},
+)
+
+# Compatibility aliases for code and documentation that used the old names.
+BASE_TOOL_SPECS = {name: definition for name, definition in TOOL_DEFINITIONS.items() if name != "delegate"}
+DELEGATE_TOOL_SPEC = TOOL_DEFINITIONS["delegate"]
+TOOL_EXAMPLES = {name: definition.example for name, definition in TOOL_DEFINITIONS.items()}
