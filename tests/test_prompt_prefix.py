@@ -61,3 +61,15 @@ def test_tool_signature_changes_when_machine_schema_constraints_change():
     }
 
     assert tool_signature(base) != tool_signature(changed)
+
+
+def test_native_tool_prefix_uses_function_tools_without_text_tool_examples(tmp_path):
+    workspace = WorkspaceContext.build(tmp_path)
+    tools = build_tool_registry(_Agent(tmp_path))
+
+    prefix = build_prompt_prefix(workspace=workspace, tools=tools, native_tools=True)
+
+    assert "provider-native function tools" in prefix.text
+    assert "Do not emit textual <tool> blocks" in prefix.text
+    assert '<tool>{"name":"read_file"' not in prefix.text
+    assert "<final>Done.</final>" in prefix.text

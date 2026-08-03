@@ -32,6 +32,14 @@ class Usage:
 
 
 @dataclass(frozen=True)
+class ModelCapabilities:
+    streaming: bool = False
+    native_tools: bool = False
+    structured_output: bool = False
+    prompt_cache: bool = False
+
+
+@dataclass(frozen=True)
 class ModelToolCall:
     call_id: str
     name: str

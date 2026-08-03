@@ -7,6 +7,7 @@ from .task_state import TaskState
 from .decisions import FinalDecision, RetryDecision, ToolDecision
 from .model_types import ModelRequest, ModelResponse
 from .providers.accumulator import IncompleteModelResponseError, ModelStreamError
+from .tool_journal import ToolCallJournal
 from .workspace import clip, now
 
 
@@ -24,6 +25,7 @@ class AgentLoop:
         task_state.resume_status = agent.resume_state.get("status", CHECKPOINT_NONE_STATUS)
         agent.current_task_state = task_state
         agent.current_run_dir = agent.run_store.start_run(task_state)
+        agent.tool_call_journal = ToolCallJournal(agent.current_run_dir / "tool_calls.jsonl")
         agent.emit_trace(
             task_state,
             "run_started",
@@ -113,11 +115,14 @@ class AgentLoop:
                 prompt_cache_key = prompt_metadata.get("prompt_cache_key")
                 prompt_cache_retention = "in_memory"
             model_started_at = time.monotonic()
+            native_tools = bool(getattr(agent.model_client, "supports_native_tools", False))
             request = ModelRequest(
                 prompt=prompt,
                 max_new_tokens=agent.max_new_tokens,
                 prompt_cache_key=prompt_cache_key,
                 prompt_cache_retention=prompt_cache_retention,
+                tool_protocol="native" if native_tools else "text",
+                tools=tuple(agent.tools.values()) if native_tools else (),
             )
             if hasattr(agent.model_client, "complete_response"):
                 def on_model_event(event):
@@ -178,7 +183,12 @@ class AgentLoop:
                 args = decision.arguments
                 task_state.record_tool(name)
                 tool_started_at = time.monotonic()
-                tool_result = agent.execute_tool(name, args)
+                tool_result = agent.execute_tool(
+                    name,
+                    args,
+                    call_id=decision.call_id or None,
+                    response_id=response.response_id,
+                )
                 result = tool_result.content
                 agent.record(
                     {
@@ -186,6 +196,8 @@ class AgentLoop:
                         "name": name,
                         "args": args,
                         "content": result,
+                        "call_id": decision.call_id,
+                        "response_id": response.response_id,
                         "created_at": now(),
                     }
                 )
@@ -197,6 +209,8 @@ class AgentLoop:
                         "name": name,
                         "args": args,
                         "result": clip(result, 500),
+                        "call_id": decision.call_id,
+                        "response_id": response.response_id,
                         "duration_ms": int((time.monotonic() - tool_started_at) * 1000),
                         **dict(tool_result.metadata or {}),
                     },

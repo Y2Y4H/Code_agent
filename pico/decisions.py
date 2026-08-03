@@ -37,7 +37,7 @@ def retry_notice(code: str, message: str) -> RetryDecision:
         code=code,
         message=(
             f"Runtime notice [{code}]: {message}. "
-            "Reply with exactly one complete <tool> call or one non-empty <final> answer."
+            "Reply with exactly one valid <tool> call or one non-empty <final> answer."
         ),
     )
 
