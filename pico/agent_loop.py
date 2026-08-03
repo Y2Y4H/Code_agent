@@ -6,6 +6,7 @@ from .checkpoint import CHECKPOINT_NONE_STATUS, CHECKPOINT_PARTIAL_STALE_STATUS,
 from .task_state import TaskState
 from .decisions import FinalDecision, RetryDecision, ToolDecision
 from .model_types import ModelRequest, ModelResponse
+from .providers.accumulator import IncompleteModelResponseError, ModelStreamError
 from .workspace import clip, now
 
 
@@ -119,7 +120,30 @@ class AgentLoop:
                 prompt_cache_retention=prompt_cache_retention,
             )
             if hasattr(agent.model_client, "complete_response"):
-                response = agent.model_client.complete_response(request)
+                def on_model_event(event):
+                    payload = {"event_type": type(event).__name__}
+                    if hasattr(event, "delta"):
+                        payload["delta_chars"] = len(str(event.delta))
+                    agent.emit_trace(task_state, "model_event", payload)
+                try:
+                    response = agent.model_client.complete_response(request, on_event=on_model_event)
+                except TypeError as exc:
+                    if "on_event" not in str(exc):
+                        raise
+                    response = agent.model_client.complete_response(request)
+                except (IncompleteModelResponseError, ModelStreamError) as exc:
+                    decision = RetryDecision(
+                        code="incomplete_model_response",
+                        message=f"Runtime notice [incomplete_model_response]: {exc}. Retry the response from the beginning.",
+                    )
+                    agent.emit_trace(
+                        task_state,
+                        "model_stream_failed",
+                        {"error": str(exc), "duration_ms": int((time.monotonic() - model_started_at) * 1000)},
+                    )
+                    agent.record({"role": "assistant", "content": decision.message, "created_at": now()})
+                    agent.run_store.write_task_state(task_state)
+                    continue
             else:
                 raw = agent.model_client.complete(
                     prompt,

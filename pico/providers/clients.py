@@ -12,6 +12,18 @@ import urllib.error
 import urllib.request
 
 from ..model_types import ModelRequest, ModelResponse
+from .accumulator import ResponseAccumulator
+from .events import (
+    KeepAlive,
+    ResponseCompleted,
+    ResponseFailed,
+    ResponseStarted,
+    TextCompleted,
+    TextDelta,
+    UnknownEvent,
+    UsageUpdated,
+)
+from .sse import SSEDecoder
 
 OPENAI_COMPATIBLE_USER_AGENT = "pico/0.1"
 
@@ -31,7 +43,7 @@ class FakeModelClient:
             raise RuntimeError("fake model ran out of outputs")
         return self.outputs.pop(0)
 
-    def complete_response(self, request: ModelRequest) -> ModelResponse:
+    def stream_response(self, request: ModelRequest):
         output = self.complete(
             request.prompt,
             request.max_new_tokens,
@@ -39,8 +51,40 @@ class FakeModelClient:
             prompt_cache_retention=request.prompt_cache_retention,
         )
         if isinstance(output, ModelResponse):
-            return output
-        return ModelResponse.from_text(output, metadata=self.last_completion_metadata, finish_reason="stop")
+            yield ResponseStarted(output.response_id)
+            if output.text:
+                yield TextCompleted(output.text)
+            yield UsageUpdated(
+                input_tokens=output.usage.input_tokens,
+                output_tokens=output.usage.output_tokens,
+                total_tokens=output.usage.total_tokens,
+                cached_tokens=output.usage.cached_tokens,
+            )
+            yield ResponseCompleted(output.response_id, output.finish_reason, output.provider_metadata)
+            return
+        if isinstance(output, (list, tuple)):
+            yield from output
+            return
+        yield ResponseStarted("fake-response")
+        yield TextCompleted(str(output))
+        yield UsageUpdated(**{
+            key: value
+            for key, value in {
+                "input_tokens": self.last_completion_metadata.get("input_tokens"),
+                "output_tokens": self.last_completion_metadata.get("output_tokens"),
+                "total_tokens": self.last_completion_metadata.get("total_tokens"),
+                "cached_tokens": self.last_completion_metadata.get("cached_tokens", 0),
+            }.items()
+        })
+        yield ResponseCompleted("fake-response", "stop", dict(self.last_completion_metadata))
+
+    def complete_response(self, request: ModelRequest, on_event=None) -> ModelResponse:
+        accumulator = ResponseAccumulator()
+        for event in self.stream_response(request):
+            if on_event is not None:
+                on_event(event)
+            accumulator.apply(event)
+        return accumulator.finalize()
 
 
 class OllamaModelClient:
@@ -93,9 +137,14 @@ class OllamaModelClient:
             raise RuntimeError(f"Ollama error: {data['error']}")
         return data.get("response", "")
 
-    def complete_response(self, request: ModelRequest) -> ModelResponse:
+    def complete_response(self, request: ModelRequest, on_event=None) -> ModelResponse:
         text = self.complete(request.prompt, request.max_new_tokens)
-        return ModelResponse.from_text(text, metadata=self.last_completion_metadata, finish_reason="stop")
+        response = ModelResponse.from_text(text, metadata=self.last_completion_metadata, finish_reason="stop")
+        if on_event is not None:
+            on_event(ResponseStarted(response.response_id, self.model))
+            on_event(TextCompleted(response.text))
+            on_event(ResponseCompleted(response.response_id, response.finish_reason, response.provider_metadata))
+        return response
 
 
 def _normalize_versioned_base_url(base_url):
@@ -240,6 +289,77 @@ def _extract_usage_cache_details(data):
     }
 
 
+
+def _openai_json_events(data, model=None):
+    if data.get("error"):
+        error = data["error"]
+        yield ResponseFailed(
+            code=str(error.get("code") if isinstance(error, dict) else "provider_error"),
+            message=str(error.get("message") if isinstance(error, dict) else error),
+        )
+        return
+    response_id = data.get("id")
+    yield ResponseStarted(response_id, data.get("model") or model)
+    text = _extract_openai_text(data)
+    if text:
+        yield TextCompleted(text)
+    usage = _extract_usage_cache_details(data)
+    yield UsageUpdated(
+        input_tokens=usage.get("input_tokens"),
+        output_tokens=usage.get("output_tokens"),
+        total_tokens=usage.get("total_tokens"),
+        cached_tokens=usage.get("cached_tokens", 0),
+    )
+    yield ResponseCompleted(response_id, data.get("status") or "completed", data)
+
+
+def _openai_sse_frame_events(frame):
+    if not frame.data or frame.data == "[DONE]":
+        return
+    try:
+        event = json.loads(frame.data)
+    except json.JSONDecodeError:
+        yield ResponseFailed("invalid_sse_json", "provider returned malformed SSE JSON", partial=True)
+        return
+    event_type = event.get("type") or frame.event or ""
+    if event_type == "response.created":
+        response = event.get("response") or {}
+        yield ResponseStarted(response.get("id"), response.get("model"))
+    elif event_type == "response.output_text.delta":
+        yield TextDelta(
+            str(event.get("delta") or ""),
+            int(event.get("output_index") or 0),
+            int(event.get("content_index") or 0),
+        )
+    elif event_type == "response.output_text.done":
+        yield TextCompleted(
+            str(event.get("text") or ""),
+            int(event.get("output_index") or 0),
+            int(event.get("content_index") or 0),
+        )
+    elif event_type == "response.completed":
+        response = event.get("response") or {}
+        usage = _extract_usage_cache_details(response)
+        yield UsageUpdated(
+            input_tokens=usage.get("input_tokens"),
+            output_tokens=usage.get("output_tokens"),
+            total_tokens=usage.get("total_tokens"),
+            cached_tokens=usage.get("cached_tokens", 0),
+        )
+        yield ResponseCompleted(response.get("id"), response.get("status") or "completed", response)
+    elif event_type in {"error", "response.failed", "response.incomplete"}:
+        error = event.get("error") or (event.get("response") or {}).get("error") or {}
+        yield ResponseFailed(
+            code=str(error.get("code") or event_type),
+            message=str(error.get("message") or "model response failed"),
+            partial=True,
+        )
+    elif event_type == "ping":
+        yield KeepAlive()
+    else:
+        yield UnknownEvent(str(event_type), event)
+
+
 class OpenAICompatibleModelClient:
     def __init__(self, model, base_url, api_key, temperature, timeout):
         self.model = model
@@ -366,14 +486,77 @@ class OpenAICompatibleModelClient:
         }
         return _extract_openai_text(data)
 
-    def complete_response(self, request: ModelRequest) -> ModelResponse:
-        text = self.complete(
-            request.prompt,
-            request.max_new_tokens,
-            prompt_cache_key=request.prompt_cache_key,
-            prompt_cache_retention=request.prompt_cache_retention,
+    def stream_response(self, request: ModelRequest):
+        payload = self._request_payload(request, stream=True)
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "User-Agent": OPENAI_COMPATIBLE_USER_AGENT,
+        }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        http_request = urllib.request.Request(
+            self.base_url + "/responses",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
         )
-        return ModelResponse.from_text(text, metadata=self.last_completion_metadata, finish_reason="stop")
+        with urllib.request.urlopen(http_request, timeout=self.timeout) as response:
+            content_type = (getattr(response, "headers", {}) or {}).get("Content-Type", "")
+            if not content_type.startswith("text/event-stream"):
+                data = json.loads(response.read().decode("utf-8"))
+                yield from _openai_json_events(data, self.model)
+                return
+            decoder = SSEDecoder()
+            while True:
+                chunk = response.read(4096)
+                if not chunk:
+                    break
+                for frame in decoder.feed(chunk):
+                    yield from _openai_sse_frame_events(frame)
+            for frame in decoder.finish():
+                yield from _openai_sse_frame_events(frame)
+
+    def complete_response(self, request: ModelRequest, on_event=None) -> ModelResponse:
+        accumulator = ResponseAccumulator()
+        for event in self.stream_response(request):
+            if on_event is not None:
+                on_event(event)
+            accumulator.apply(event)
+        response = accumulator.finalize()
+        metadata = response.completion_metadata()
+        metadata.update({
+            "prompt_cache_supported": self.supports_prompt_cache,
+            "prompt_cache_key": request.prompt_cache_key,
+            "prompt_cache_retention": request.prompt_cache_retention,
+        })
+        self.last_completion_metadata = metadata
+        return ModelResponse(
+            response_id=response.response_id,
+            text=response.text,
+            tool_calls=response.tool_calls,
+            finish_reason=response.finish_reason,
+            usage=response.usage,
+            provider_metadata=metadata,
+        )
+
+    def _request_payload(self, request: ModelRequest, *, stream: bool) -> dict:
+        payload = {
+            "model": self.model,
+            "input": [{
+                "role": "user",
+                "content": [{"type": "input_text", "text": request.prompt}],
+            }],
+            "max_output_tokens": request.max_new_tokens,
+            "stream": stream,
+        }
+        if self.temperature is not None:
+            payload["temperature"] = self.temperature
+        if self.supports_prompt_cache and request.prompt_cache_key:
+            payload["prompt_cache_key"] = request.prompt_cache_key
+        if self.supports_prompt_cache and request.prompt_cache_retention:
+            payload["prompt_cache_retention"] = request.prompt_cache_retention
+        return payload
 
 
 def _extract_anthropic_text(data):
@@ -466,11 +649,16 @@ class AnthropicCompatibleModelClient:
             return text
         raise RuntimeError("Anthropic-compatible error: could not extract text from response")
 
-    def complete_response(self, request: ModelRequest) -> ModelResponse:
+    def complete_response(self, request: ModelRequest, on_event=None) -> ModelResponse:
         text = self.complete(
             request.prompt,
             request.max_new_tokens,
             prompt_cache_key=request.prompt_cache_key,
             prompt_cache_retention=request.prompt_cache_retention,
         )
-        return ModelResponse.from_text(text, metadata=self.last_completion_metadata, finish_reason="stop")
+        response = ModelResponse.from_text(text, metadata=self.last_completion_metadata, finish_reason="stop")
+        if on_event is not None:
+            on_event(ResponseStarted(response.response_id, self.model))
+            on_event(TextCompleted(response.text))
+            on_event(ResponseCompleted(response.response_id, response.finish_reason, response.provider_metadata))
+        return response
