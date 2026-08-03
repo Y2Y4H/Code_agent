@@ -11,6 +11,8 @@ from http.client import RemoteDisconnected
 import urllib.error
 import urllib.request
 
+from ..model_types import ModelRequest, ModelResponse
+
 OPENAI_COMPATIBLE_USER_AGENT = "pico/0.1"
 
 
@@ -28,6 +30,17 @@ class FakeModelClient:
         if not self.outputs:
             raise RuntimeError("fake model ran out of outputs")
         return self.outputs.pop(0)
+
+    def complete_response(self, request: ModelRequest) -> ModelResponse:
+        output = self.complete(
+            request.prompt,
+            request.max_new_tokens,
+            prompt_cache_key=request.prompt_cache_key,
+            prompt_cache_retention=request.prompt_cache_retention,
+        )
+        if isinstance(output, ModelResponse):
+            return output
+        return ModelResponse.from_text(output, metadata=self.last_completion_metadata, finish_reason="stop")
 
 
 class OllamaModelClient:
@@ -79,6 +92,10 @@ class OllamaModelClient:
         if data.get("error"):
             raise RuntimeError(f"Ollama error: {data['error']}")
         return data.get("response", "")
+
+    def complete_response(self, request: ModelRequest) -> ModelResponse:
+        text = self.complete(request.prompt, request.max_new_tokens)
+        return ModelResponse.from_text(text, metadata=self.last_completion_metadata, finish_reason="stop")
 
 
 def _normalize_versioned_base_url(base_url):
@@ -349,6 +366,15 @@ class OpenAICompatibleModelClient:
         }
         return _extract_openai_text(data)
 
+    def complete_response(self, request: ModelRequest) -> ModelResponse:
+        text = self.complete(
+            request.prompt,
+            request.max_new_tokens,
+            prompt_cache_key=request.prompt_cache_key,
+            prompt_cache_retention=request.prompt_cache_retention,
+        )
+        return ModelResponse.from_text(text, metadata=self.last_completion_metadata, finish_reason="stop")
+
 
 def _extract_anthropic_text(data):
     for item in data.get("content", []):
@@ -439,3 +465,12 @@ class AnthropicCompatibleModelClient:
         if text:
             return text
         raise RuntimeError("Anthropic-compatible error: could not extract text from response")
+
+    def complete_response(self, request: ModelRequest) -> ModelResponse:
+        text = self.complete(
+            request.prompt,
+            request.max_new_tokens,
+            prompt_cache_key=request.prompt_cache_key,
+            prompt_cache_retention=request.prompt_cache_retention,
+        )
+        return ModelResponse.from_text(text, metadata=self.last_completion_metadata, finish_reason="stop")

@@ -4,6 +4,8 @@ import time
 
 from .checkpoint import CHECKPOINT_NONE_STATUS, CHECKPOINT_PARTIAL_STALE_STATUS, CHECKPOINT_WORKSPACE_MISMATCH_STATUS
 from .task_state import TaskState
+from .decisions import FinalDecision, RetryDecision, ToolDecision
+from .model_types import ModelRequest, ModelResponse
 from .workspace import clip, now
 
 
@@ -110,34 +112,46 @@ class AgentLoop:
                 prompt_cache_key = prompt_metadata.get("prompt_cache_key")
                 prompt_cache_retention = "in_memory"
             model_started_at = time.monotonic()
-            raw = agent.model_client.complete(
-                prompt,
-                agent.max_new_tokens,
+            request = ModelRequest(
+                prompt=prompt,
+                max_new_tokens=agent.max_new_tokens,
                 prompt_cache_key=prompt_cache_key,
                 prompt_cache_retention=prompt_cache_retention,
             )
-            completion_metadata = dict(getattr(agent.model_client, "last_completion_metadata", {}) or {})
+            if hasattr(agent.model_client, "complete_response"):
+                response = agent.model_client.complete_response(request)
+            else:
+                raw = agent.model_client.complete(
+                    prompt,
+                    agent.max_new_tokens,
+                    prompt_cache_key=prompt_cache_key,
+                    prompt_cache_retention=prompt_cache_retention,
+                )
+                response = ModelResponse.from_text(
+                    raw,
+                    metadata=dict(getattr(agent.model_client, "last_completion_metadata", {}) or {}),
+                )
+            completion_metadata = response.completion_metadata()
             if completion_metadata:
-                # 把后端返回的 usage/cache 统计并回 prompt_metadata，
-                # 方便统一写入 report 和 trace。
                 prompt_metadata.update(completion_metadata)
             agent.last_completion_metadata = completion_metadata
             agent.last_prompt_metadata = prompt_metadata
-            kind, payload = agent.parse(raw)
+            decision = agent.decision_parser.parse(response)
             agent.emit_trace(
                 task_state,
                 "model_parsed",
                 {
-                    "kind": kind,
+                    "kind": decision.kind,
+                    "decision_type": type(decision).__name__,
                     "completion_metadata": completion_metadata,
                     "duration_ms": int((time.monotonic() - model_started_at) * 1000),
                 },
             )
 
-            if kind == "tool":
+            if isinstance(decision, ToolDecision):
                 tool_steps += 1
-                name = payload.get("name", "")
-                args = payload.get("args", {})
+                name = decision.name
+                args = decision.arguments
                 task_state.record_tool(name)
                 tool_started_at = time.monotonic()
                 tool_result = agent.execute_tool(name, args)
@@ -175,12 +189,14 @@ class AgentLoop:
                 )
                 continue
 
-            if kind == "retry":
-                agent.record({"role": "assistant", "content": payload, "created_at": now()})
+            if isinstance(decision, RetryDecision):
+                agent.record({"role": "assistant", "content": decision.message, "created_at": now()})
                 agent.run_store.write_task_state(task_state)
                 continue
 
-            final = (payload or raw).strip()
+            if not isinstance(decision, FinalDecision):
+                raise RuntimeError(f"unsupported agent decision: {type(decision).__name__}")
+            final = decision.text.strip()
             agent.record({"role": "assistant", "content": final, "created_at": now()})
             task_state.finish_success(final)
             agent.promote_durable_memory(user_message, final)
