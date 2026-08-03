@@ -19,16 +19,33 @@ class PromptPrefix:
     built_at: str
 
 
+def _tool_value(tool, name, default=None):
+    if hasattr(tool, name):
+        return getattr(tool, name)
+    if isinstance(tool, dict):
+        return tool.get(name, default)
+    try:
+        return tool[name]
+    except (KeyError, TypeError):
+        return default
+
+
 def tool_signature(tools):
     payload = []
     for name in sorted(tools):
         tool = tools[name]
+        # Runtime identity follows the machine-enforced JSON Schema, not only the
+        # compact human display signature. Constraint changes therefore invalidate
+        # stale checkpoints and prompt-cache identities.
+        parameters = _tool_value(tool, "parameters")
+        if parameters is None:
+            parameters = _tool_value(tool, "schema", {})
         payload.append(
             {
                 "name": name,
-                "schema": tool["schema"],
-                "risky": tool["risky"],
-                "description": tool["description"],
+                "parameters": parameters,
+                "risky": bool(_tool_value(tool, "risky", False)),
+                "description": str(_tool_value(tool, "description", "")),
             }
         )
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
@@ -41,16 +58,13 @@ def build_prompt_prefix(workspace, tools, built_at=None):
         risk = "approval required" if tool["risky"] else "safe"
         tool_lines.append(f"- {name}({fields}) [{risk}] {tool['description']}")
     tool_text = "\n".join(tool_lines)
-    examples = "\n".join(
-        [
-            '<tool>{"name":"list_files","args":{"path":"."}}</tool>',
-            '<tool>{"name":"read_file","args":{"path":"README.md","start":1,"end":80}}</tool>',
-            '<tool name="write_file" path="binary_search.py"><content>def binary_search(nums, target):\n    return -1\n</content></tool>',
-            '<tool name="patch_file" path="binary_search.py"><old_text>return -1</old_text><new_text>return mid</new_text></tool>',
-            '<tool>{"name":"run_shell","args":{"command":"uv run --with pytest python -m pytest -q","timeout":20}}</tool>',
-            "<final>Done.</final>",
-        ]
-    )
+    examples = [
+        str(_tool_value(tool, "example", ""))
+        for tool in tools.values()
+        if str(_tool_value(tool, "example", "")).strip()
+    ]
+    examples.append("<final>Done.</final>")
+    examples = "\n".join(examples)
     # prefix 可以理解成 agent 的“工作手册”：
     # 它是谁、工具怎么调用、当前仓库是什么状态，都写在这里。
     text = textwrap.dedent(

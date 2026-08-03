@@ -573,7 +573,7 @@ class Pico:
 
     def validate_tool(self, name, args):
         """把通用工具校验和 runtime 级额外约束串起来。"""
-        toolkit.validate_tool(self.tool_context(), name, args)
+        return toolkit.validate_tool(self.tool_context(), name, args)
 
     def tool_context(self):
         return ToolContext(

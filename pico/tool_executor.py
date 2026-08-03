@@ -68,7 +68,7 @@ class ToolExecutor:
             )
 
         try:
-            agent.validate_tool(name, args)
+            args = agent.validate_tool(name, args)
         except Exception as exc:
             example = agent.tool_example(name)
             message = f"error: invalid arguments for {name}: {exc}"
