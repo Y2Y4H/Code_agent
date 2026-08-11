@@ -1,0 +1,22 @@
+{
+  "servers": {
+    "github": {
+      "transport": "http",
+      "url": "https://example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${GITHUB_MCP_TOKEN}"
+      },
+      "read_only_tools": ["get_pr", "search_code"],
+      "blocked_tools": ["delete_repository"],
+      "timeout": 20
+    },
+    "local-analysis": {
+      "transport": "stdio",
+      "command": ["python", "tools/local_mcp_server.py"],
+      "env": {
+        "ANALYSIS_TOKEN": "${LOCAL_ANALYSIS_TOKEN}"
+      },
+      "read_only_tools": ["inspect"]
+    }
+  }
+}

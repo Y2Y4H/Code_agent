@@ -2,7 +2,12 @@
 
 import time
 
-from .checkpoint import CHECKPOINT_NONE_STATUS, CHECKPOINT_PARTIAL_STALE_STATUS, CHECKPOINT_WORKSPACE_MISMATCH_STATUS
+from .checkpoint import (
+    CHECKPOINT_CAPABILITY_MISMATCH_STATUS,
+    CHECKPOINT_NONE_STATUS,
+    CHECKPOINT_PARTIAL_STALE_STATUS,
+    CHECKPOINT_WORKSPACE_MISMATCH_STATUS,
+)
 from .task_state import TaskState
 from .decisions import FinalDecision, RetryDecision, ToolDecision
 from .model_types import ModelRequest, ModelResponse
@@ -86,6 +91,26 @@ class AgentLoop:
                     {
                         "checkpoint_id": checkpoint["checkpoint_id"],
                         "trigger": "workspace_mismatch",
+                    },
+                )
+            elif prompt_metadata.get("resume_status") == CHECKPOINT_CAPABILITY_MISMATCH_STATUS:
+                agent.emit_trace(
+                    task_state,
+                    "capability_mismatch",
+                    {
+                        "mismatches": list(prompt_metadata.get("capability_mismatches", [])),
+                    },
+                )
+                checkpoint = agent.create_checkpoint(
+                    task_state, user_message, trigger="capability_mismatch"
+                )
+                agent.run_store.write_task_state(task_state)
+                agent.emit_trace(
+                    task_state,
+                    "checkpoint_created",
+                    {
+                        "checkpoint_id": checkpoint["checkpoint_id"],
+                        "trigger": "capability_mismatch",
                     },
                 )
             compaction = dict(prompt_metadata.get("context_compaction", {}) or {})
@@ -222,6 +247,8 @@ class AgentLoop:
                         "created_at": now(),
                     }
                 )
+                if hasattr(agent, "after_tool_recorded"):
+                    agent.after_tool_recorded(name, args, result, dict(tool_result.metadata or {}))
                 agent.run_store.write_task_state(task_state)
                 agent.emit_trace(
                     task_state,

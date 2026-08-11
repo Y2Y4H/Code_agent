@@ -2,6 +2,7 @@ from pico import FakeModelClient, Pico, SessionStore, WorkspaceContext
 from pico.checkpoint import (
     CHECKPOINT_FULL_VALID_STATUS,
     CHECKPOINT_PARTIAL_STALE_STATUS,
+    CHECKPOINT_SCHEMA_VERSION,
     create_checkpoint,
     evaluate_resume_state,
 )
@@ -34,7 +35,7 @@ def test_checkpoint_v2_records_task_contract_progress_evidence_and_context(tmp_p
 
     checkpoint = create_checkpoint(agent, state, "Improve docs", "tool_executed")
 
-    assert checkpoint["schema_version"] == "checkpoint-v2"
+    assert checkpoint["schema_version"] == CHECKPOINT_SCHEMA_VERSION
     assert checkpoint["task_contract"]["objective"] == "Improve docs"
     assert checkpoint["progress"]["current_phase"] == "executing"
     assert checkpoint["evidence"]["validation_commands"] == ["pytest -q"]

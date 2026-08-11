@@ -82,6 +82,140 @@ uv run pico "inspect the test failures and propose a fix"
 python -m pico
 ```
 
+## Skill 与 MCP Capability Runtime
+
+这一版 Pico 新增统一 Capability Runtime，但不会在 `AgentLoop` 里增加
+`if skill` / `if mcp` 分支：
+
+```text
+SkillRegistry ──────┐
+Local Tools ────────┼─> CapabilityRuntime ─> ToolDefinition ─> ToolExecutor
+MCP Tools/Resources ┘
+```
+
+### Agent Skills
+
+项目 Skill 默认从下面两个目录发现：
+
+```text
+.agents/skills/<skill-name>/SKILL.md
+.pico/skills/<skill-name>/SKILL.md
+```
+
+`SKILL.md` 示例：
+
+```markdown
+---
+name: code-review
+description: Review code changes for correctness, security and regressions.
+allowed-tools: read_file run_shell
+metadata:
+  version: "1.0"
+---
+
+1. Inspect the changed implementation.
+2. Find correctness/security risks before style issues.
+3. Run focused validation.
+4. Return findings ordered by severity.
+```
+
+Pico 使用 progressive disclosure：基础 Prompt 只放 Skill 的 name/description；
+模型判断任务匹配后调用 `activate_skill`，下一轮才注入完整 Skill instructions；
+Skill 目录下的 references/scripts/assets 继续通过 `read_skill_resource` 按需读取。
+
+`allowed-tools` 只是 Skill 的工作流提示，**不会授予权限**。真正权限仍由
+ToolExecutor、`--approval`、read-only 和 tool allowlist 强制执行。
+
+REPL：
+
+```text
+/skills
+/skill code-review
+```
+
+需要关闭 Skill：
+
+```bash
+uv run pico --disable-skills
+```
+
+### MCP
+
+MCP Server 配置位于工作区：
+
+```text
+.pico/mcp.json
+```
+
+例如 HTTP Server：
+
+```json
+{
+  "servers": {
+    "github": {
+      "transport": "http",
+      "url": "https://example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${GITHUB_MCP_TOKEN}"
+      },
+      "read_only_tools": ["get_pr", "search_code"],
+      "blocked_tools": ["delete_repository"],
+      "timeout": 20
+    }
+  }
+}
+```
+
+也支持 stdio：
+
+```json
+{
+  "servers": {
+    "local-analysis": {
+      "transport": "stdio",
+      "command": ["python", "tools/local_mcp_server.py"],
+      "env": {
+        "ANALYSIS_TOKEN": "${LOCAL_ANALYSIS_TOKEN}"
+      },
+      "read_only_tools": ["inspect"]
+    }
+  }
+}
+```
+
+MCP Tool 会被转换成统一 Pico Tool：
+
+```text
+server=github, tool=search_code
+        ↓
+mcp.github.search_code
+        ↓
+ToolDefinition(origin=mcp, source=github, effect=external_read)
+```
+
+安全策略默认 fail-closed：除非本地 `.pico/mcp.json` 明确将某个工具列在
+`read_only_tools`，外部 MCP Tool 都视为高风险外部写能力，并继续经过 Pico
+原有审批策略。Server 自己返回的 annotations 不会自动降低风险。
+
+MCP Resource 不会自动全部注入 Prompt。模型可先调用 `mcp_list_resources`，再用
+`mcp_read_resource` 按需读取；读取结果进入完整 Tool History，并可提纯为带
+URI/content hash/TTL provenance 的 Memory。
+
+REPL：
+
+```text
+/mcp
+```
+
+关闭 MCP：
+
+```bash
+uv run pico --disable-mcp
+```
+
+完整设计见 `docs/capability-runtime/`，可复制的示例位于
+`examples/capabilities/`。
+
 ## 模型后端
 
 Pico 把 **模型厂商** 和 **API 协议** 分开处理。

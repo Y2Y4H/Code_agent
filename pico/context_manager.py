@@ -17,6 +17,9 @@ from .features import memory as memorylib
 DEFAULT_SECTION_FLOORS_TOKENS = {
     "prefix": 512,
     "instructions": 128,
+    "skill_catalog": 64,
+    "active_skills": 256,
+    "capability_context": 96,
     "task_context": 256,
     "memory": 128,
     "relevant_memory": 128,
@@ -27,15 +30,21 @@ DEFAULT_SECTION_FLOORS_TOKENS = {
 # for the emergency fallback when the remaining prompt still does not fit.
 DEFAULT_REDUCTION_ORDER = (
     "relevant_memory",
+    "skill_catalog",
+    "capability_context",
     "memory",
     "instructions",
     "task_context",
+    "active_skills",
     "prefix",
     "history",
 )
 SECTION_ORDER = (
     "prefix",
     "instructions",
+    "skill_catalog",
+    "active_skills",
+    "capability_context",
     "task_context",
     "memory",
     "relevant_memory",
@@ -235,6 +244,16 @@ class ContextManager:
         return {
             "memory": memory_enabled,
             "relevant_memory": relevant_memory_enabled,
+            "skills": (
+                self.agent.feature_enabled("skills")
+                if hasattr(self.agent, "feature_enabled")
+                else True
+            ),
+            "mcp": (
+                self.agent.feature_enabled("mcp")
+                if hasattr(self.agent, "feature_enabled")
+                else True
+            ),
             "context_reduction": context_reduction_enabled,
             "context_compaction": (
                 self.agent.feature_enabled("context_compaction")
@@ -293,9 +312,21 @@ class ContextManager:
         task_context_parts = [
             part for part in (active_context, checkpoint_text) if part
         ]
+        capability_runtime = getattr(self.agent, "capability_runtime", None)
+        skill_catalog = ""
+        active_skills = ""
+        capability_context = ""
+        if capability_runtime is not None and features.get("skills", True):
+            skill_catalog = capability_runtime.skill_catalog_text()
+            active_skills = capability_runtime.active_skills_text()
+        if capability_runtime is not None and features.get("mcp", True):
+            capability_context = capability_runtime.capability_context_text()
         return {
             "prefix": str(getattr(self.agent, "prefix", "")),
             "instructions": instruction_text,
+            "skill_catalog": skill_catalog,
+            "active_skills": active_skills,
+            "capability_context": capability_context,
             "task_context": "\n\n".join(task_context_parts)
             or "Task context:\n- none",
             "memory": "Memory:\n- disabled"
@@ -890,6 +921,11 @@ class ContextManager:
                     rendered["relevant_memory"].details.get("rendered_count", 0)
                 ),
             },
+            "capabilities": (
+                self.agent.capability_runtime.snapshot()
+                if hasattr(self.agent, "capability_runtime")
+                else {}
+            ),
             "history": {
                 "raw_chars": rendered["history"].raw_chars,
                 "rendered_chars": rendered["history"].rendered_chars,

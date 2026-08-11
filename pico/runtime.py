@@ -17,6 +17,7 @@ from . import context_state as contextlib
 from .features import memory as memorylib
 from . import security as securitylib
 from .context_manager import ContextManager
+from .capabilities import CapabilityRuntime
 from .checkpoint import CHECKPOINT_NONE_STATUS
 from .prompt_prefix import build_prompt_prefix, tool_signature
 from .instructions import ProjectInstructionLoader
@@ -37,6 +38,8 @@ DEFAULT_FEATURE_FLAGS = {
     "context_reduction": True,
     "context_compaction": True,
     "project_instructions": True,
+    "skills": True,
+    "mcp": True,
     "prompt_cache": True,
 }
 DURABLE_MEMORY_INTENT_PATTERN = re.compile(r"(?i)\b(capture|remember|save|store|persist|note)\b")
@@ -122,6 +125,8 @@ class Pico:
             )
         )
         self.session["memory"] = self.memory.to_dict()
+        self.capability_runtime = CapabilityRuntime(self)
+        self.secret_env_names.update(self.capability_runtime.secret_env_names)
         self.tools = self._apply_tool_allowlist(self.build_tools())
         self.tool_executor = ToolExecutor(self)
         self.prefix_state = self.build_prefix()
@@ -173,6 +178,13 @@ class Pico:
         resume_state = self.session.setdefault("resume_state", {})
         if not isinstance(resume_state, dict):
             self.session["resume_state"] = {}
+        capabilities = self.session.setdefault("capabilities", {})
+        if not isinstance(capabilities, dict):
+            capabilities = {}
+            self.session["capabilities"] = capabilities
+        active_skills = capabilities.setdefault("active_skills", {})
+        if not isinstance(active_skills, dict):
+            capabilities["active_skills"] = {}
 
     def current_runtime_identity(self):
         return checkpointlib.current_runtime_identity(self)
@@ -231,7 +243,11 @@ class Pico:
         del bucket[:-limit]
 
     def build_tools(self):
-        return toolkit.build_tool_registry(self.tool_context())
+        local_tools = toolkit.build_tool_registry(self.tool_context())
+        capability_runtime = getattr(self, "capability_runtime", None)
+        if capability_runtime is None:
+            return local_tools
+        return capability_runtime.build_tool_registry(local_tools)
 
     @staticmethod
     def _normalize_allowed_tools(allowed_tools):
@@ -242,12 +258,12 @@ class Pico:
             raise ValueError("allowed_tools must be a non-empty sequence of tool names")
         return normalized
 
-    def _apply_tool_allowlist(self, tools):
+    def _apply_tool_allowlist(self, tools, *, strict=True):
         if self.allowed_tools is None:
             return tools
-        legal_names = toolkit.legal_tool_names()
+        legal_names = set(tools)
         unknown = [name for name in self.allowed_tools if name not in legal_names]
-        if unknown:
+        if unknown and strict:
             raise ValueError(f"unknown allowed tool: {', '.join(unknown)}")
         allowed = set(self.allowed_tools)
         return {
@@ -274,27 +290,59 @@ class Pico:
         previous_hash = getattr(getattr(self, "prefix_state", None), "hash", None)
         previous_workspace_fingerprint = getattr(getattr(self, "prefix_state", None), "workspace_fingerprint", None)
 
-        # 工作区事实相对稳定，所以这里按整体刷新；
-        # 只有这些事实真的变化了，才重建完整 prefix。
+        capability_refresh = None
+        if hasattr(self, "capability_runtime"):
+            capability_refresh = self.capability_runtime.refresh()
+            if capability_refresh.tool_catalog_changed:
+                # Dynamic MCP tools can disappear between refreshes. At runtime
+                # fail closed by dropping unavailable allowlisted capabilities;
+                # checkpoint capability signatures will force re-planning.
+                self.tools = self._apply_tool_allowlist(self.build_tools(), strict=False)
+
+        # 工作区事实相对稳定，所以这里按整体刷新；动态能力目录发生变化时也
+        # 需要重建 prefix，因为 provider-native tool schema / text tool contract 变了。
         refreshed_workspace = WorkspaceContext.build(self.root)
         refreshed_workspace_fingerprint = refreshed_workspace.fingerprint()
         workspace_changed = force or refreshed_workspace_fingerprint != previous_workspace_fingerprint
         if workspace_changed:
             self.workspace = refreshed_workspace
 
-        prefix_state = self.build_prefix() if workspace_changed or force or previous_hash is None else self.prefix_state
+        capability_changed = bool(capability_refresh and capability_refresh.tool_catalog_changed)
+        prefix_state = (
+            self.build_prefix()
+            if workspace_changed or capability_changed or force or previous_hash is None
+            else self.prefix_state
+        )
         prefix_changed = force or previous_hash != prefix_state.hash
         if prefix_changed:
             self._apply_prefix_state(prefix_state)
 
         self._last_prefix_refresh = {
             "workspace_changed": workspace_changed,
+            "capability_changed": capability_changed,
             "prefix_changed": prefix_changed,
         }
         return dict(self._last_prefix_refresh)
 
     def memory_text(self):
         return self.memory.render_memory_text()
+
+    def skills_text(self):
+        if not hasattr(self, "capability_runtime"):
+            return "(skills unavailable)"
+        catalog = self.capability_runtime.skill_catalog_text() or "(no skills discovered)"
+        active = self.capability_runtime.active_skills_text()
+        return catalog + (("\n\n" + active) if active else "")
+
+    def mcp_text(self):
+        if not hasattr(self, "capability_runtime"):
+            return "(MCP unavailable)"
+        return self.capability_runtime.capability_context_text() or "(no MCP servers configured)"
+
+    def activate_skill(self, name):
+        if not hasattr(self, "capability_runtime"):
+            raise ValueError("skills unavailable")
+        return self.capability_runtime.activate_skill(name)
 
     def history_text(self):
         history = self.session["history"]
@@ -387,12 +435,16 @@ class Pico:
                 "tool_signature": self.prefix_state.tool_signature,
                 "workspace_changed": refresh["workspace_changed"],
                 "prefix_changed": refresh["prefix_changed"],
+                "capability_changed": bool(refresh.get("capability_changed", False)),
+                "capability_signature": self.capability_runtime.signature() if hasattr(self, "capability_runtime") else "",
                 "prompt_cache_supported": bool(getattr(self.model_client, "supports_prompt_cache", False)),
                 "resume_status": self.resume_state.get("status", CHECKPOINT_NONE_STATUS),
                 "context_fingerprint": contextlib.context_fingerprint(self.session.get("context_state")),
                 "stale_summary_invalidations": int(self.resume_state.get("stale_summary_invalidations", 0)),
                 "stale_paths": list(self.resume_state.get("stale_paths", [])),
                 "runtime_identity_mismatch_fields": list(self.resume_state.get("runtime_identity_mismatch_fields", [])),
+                "capability_mismatch": bool(self.resume_state.get("capability_mismatch", False)),
+                "capability_mismatches": list(self.resume_state.get("capability_mismatches", [])),
             }
         )
         metadata.update(self.detected_secret_env_summary())
@@ -464,6 +516,28 @@ class Pico:
         """
         if not self.feature_enabled("memory"):
             return
+
+        if name == "mcp_read_resource" and hasattr(self, "capability_runtime"):
+            server = str(args.get("server", "")).strip()
+            uri = str(args.get("uri", "")).strip()
+            if server and uri:
+                metadata = self.capability_runtime.resource_memory_metadata(server, uri)
+                summary = memorylib.summarize_read_result(result)
+                candidate = memorylib.MemoryCandidate(
+                    text=summary,
+                    kind="artifact",
+                    scope="session",
+                    tags=("mcp", server, uri),
+                    source_type="mcp-resource",
+                    source=uri,
+                    source_hash=str(metadata.get("content_hash", "")),
+                    confidence=0.85,
+                    expires_at=str(metadata.get("expires_at", "")),
+                )
+                self.memory.commit_candidate(candidate, self.memory_write_policy)
+                self.session["memory"] = self.memory.to_dict()
+            return
+
         path = args.get("path")
         if not path:
             return
@@ -490,6 +564,12 @@ class Pico:
         elif name in {"write_file", "patch_file"}:
             self.memory.invalidate_file_summary(canonical_path)
         self.session["memory"] = self.memory.to_dict()
+
+    def after_tool_recorded(self, name, args, result, metadata):
+        """Update derived state only after the canonical tool event is persisted."""
+        self.update_memory_after_tool(name, args, result)
+        self.record_process_note_for_tool(name, metadata)
+        self.session_path = self.session_store.save(self.session)
 
     def note_tool(self, name, args, result):
         self.update_memory_after_tool(name, args, result)
@@ -609,7 +689,16 @@ class Pico:
         工具是否存在、参数是否合法、是否重复、是否需要审批、执行结果是否裁剪、
         是否需要回写记忆。
         """
-        return self.execute_tool(name, args).content
+        result = self.execute_tool(name, args)
+        # ``run_tool`` is the legacy direct-execution convenience API used by
+        # tests/embedders; it has no canonical AgentLoop history event to wait
+        # for. Preserve its historical derived-memory behavior here. The real
+        # AgentLoop uses ``execute_tool`` and calls ``after_tool_recorded`` only
+        # after persisting the tool event.
+        self.update_memory_after_tool(name, args, result.content)
+        self.record_process_note_for_tool(name, result.metadata)
+        self.session_path = self.session_store.save(self.session)
+        return result.content
 
     def repeated_tool_call(self, name, args):
         # Compare canonical schema-normalized arguments so `{}` and `{"path": "."}`
@@ -658,14 +747,23 @@ class Pico:
             "durable_rejections": list(self.last_durable_rejections),
             "durable_superseded": list(self.last_durable_superseded),
             "redacted_env": self.detected_secret_env_summary(),
+            "capabilities": self.capability_runtime.snapshot() if hasattr(self, "capability_runtime") else {},
         }
 
     def tool_example(self, name):
+        tool = self.tools.get(name)
+        if tool is not None:
+            return str(getattr(tool, "example", "") or "")
         return toolkit.tool_example(name)
 
     def validate_tool(self, name, args):
-        """把通用工具校验和 runtime 级额外约束串起来。"""
-        return toolkit.validate_tool(self.tool_context(), name, args)
+        """Validate local tools with workspace rules and dynamic capabilities by schema."""
+        if name in toolkit.TOOL_DEFINITIONS:
+            return toolkit.validate_tool(self.tool_context(), name, args)
+        tool = self.tools.get(name)
+        if tool is None:
+            raise ValueError(f"unknown tool '{name}'")
+        return tool.validate_arguments(args)
 
     def tool_context(self):
         return ToolContext(
@@ -859,6 +957,7 @@ class Pico:
         self.session["memory"].update(memorylib.default_memory_state())
         self.memory = memorylib.LayeredMemory(self.session["memory"], workspace_root=self.root)
         self.session["context_state"] = contextlib.default_context_state()
+        self.session.setdefault("capabilities", {})["active_skills"] = {}
         self.session_store.save(self.session)
 
     def path(self, raw_path):

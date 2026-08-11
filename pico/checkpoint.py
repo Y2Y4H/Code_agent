@@ -13,12 +13,13 @@ from . import context_state as contextlib
 from .features import memory as memorylib
 from .workspace import clip, now
 
-CHECKPOINT_SCHEMA_VERSION = "checkpoint-v2"
+CHECKPOINT_SCHEMA_VERSION = "checkpoint-v3"
 CHECKPOINT_NONE_STATUS = "no-checkpoint"
 CHECKPOINT_FULL_VALID_STATUS = "full-valid"
 CHECKPOINT_PARTIAL_STALE_STATUS = "partial-stale"
 CHECKPOINT_WORKSPACE_MISMATCH_STATUS = "workspace-mismatch"
 CHECKPOINT_CONTEXT_MISMATCH_STATUS = "context-mismatch"
+CHECKPOINT_CAPABILITY_MISMATCH_STATUS = "capability-mismatch"
 CHECKPOINT_SCHEMA_MISMATCH_STATUS = "schema-mismatch"
 
 RUNTIME_IDENTITY_KEYS = (
@@ -56,6 +57,11 @@ def current_runtime_identity(agent):
             agent.workspace.fingerprint(),
         ),
         "tool_signature": agent.tool_signature(),
+        "capability_signature": (
+            agent.capability_runtime.signature()
+            if hasattr(agent, "capability_runtime")
+            else ""
+        ),
         "context_policy": {
             "context_window_tokens": int(getattr(policy, "context_window_tokens", 0)),
             "reserve_tokens": int(getattr(policy, "reserve_tokens", 0)),
@@ -85,6 +91,8 @@ def evaluate_resume_state(agent):
     stale_paths = list(invalidated)
     mismatch_fields = []
     context_mismatch = False
+    capability_mismatch = False
+    capability_mismatches = []
 
     if checkpoint:
         if checkpoint.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
@@ -112,6 +120,30 @@ def evaluate_resume_state(agent):
                     mismatch_fields.append(key)
             mismatch_fields.sort()
 
+            saved_capabilities = dict(checkpoint.get("capabilities", {}) or {})
+            current_capabilities = (
+                agent.capability_runtime.snapshot()
+                if hasattr(agent, "capability_runtime")
+                else {}
+            )
+            saved_capability_signature = str(
+                saved_identity.get("capability_signature")
+                or saved_capabilities.get("signature", "")
+            )
+            current_capability_signature = str(
+                current_identity.get("capability_signature", "")
+            )
+            capability_mismatch = bool(
+                saved_capability_signature
+                and saved_capability_signature != current_capability_signature
+            )
+            if hasattr(agent, "capability_runtime"):
+                capability_mismatches = list(
+                    agent.capability_runtime.skill_registry.active_mismatches(agent.session)
+                )
+                if capability_mismatches:
+                    capability_mismatch = True
+
             saved_context = checkpoint.get("context", {})
             saved_compaction_id = str(saved_context.get("active_compaction_id", "")).strip()
             current_context_state = contextlib.normalize_context_state(
@@ -132,8 +164,10 @@ def evaluate_resume_state(agent):
 
             if stale_paths:
                 status = CHECKPOINT_PARTIAL_STALE_STATUS
-            elif mismatch_fields:
+            elif mismatch_fields and not (capability_mismatch and set(mismatch_fields) <= {"tool_signature"}):
                 status = CHECKPOINT_WORKSPACE_MISMATCH_STATUS
+            elif capability_mismatch:
+                status = CHECKPOINT_CAPABILITY_MISMATCH_STATUS
             elif context_mismatch:
                 status = CHECKPOINT_CONTEXT_MISMATCH_STATUS
             else:
@@ -150,6 +184,10 @@ def evaluate_resume_state(agent):
         required_actions.append(
             "Reload the active context summary and recent transcript before continuing."
         )
+    if status == CHECKPOINT_CAPABILITY_MISMATCH_STATUS:
+        required_actions.append(
+            "Refresh Skill/MCP capabilities and re-plan remaining work before relying on the saved capability assumptions."
+        )
     if status == CHECKPOINT_SCHEMA_MISMATCH_STATUS:
         required_actions.append("Ignore the incompatible checkpoint and rebuild task state.")
 
@@ -158,6 +196,8 @@ def evaluate_resume_state(agent):
         "stale_paths": stale_paths,
         "runtime_identity_mismatch_fields": mismatch_fields,
         "context_mismatch": context_mismatch,
+        "capability_mismatch": capability_mismatch,
+        "capability_mismatches": capability_mismatches,
         "required_actions": required_actions,
         "trusted_sections": _trusted_sections(status),
         "stale_summary_invalidations": max(
@@ -210,6 +250,26 @@ def render_checkpoint_text(agent):
         lines.append("- Stale paths: " + ", ".join(resume_state["stale_paths"]))
     if resume_state.get("required_actions"):
         lines.append("- Required resume actions: " + " | ".join(resume_state["required_actions"]))
+    capability_state = dict(checkpoint.get("capabilities", {}) or {})
+    skill_state = dict(capability_state.get("skills", {}) or {})
+    active_skills = list(skill_state.get("active", []) or [])
+    if active_skills:
+        lines.append("- Active skills: " + ", ".join(active_skills))
+    mcp_servers = [
+        str(item.get("name", ""))
+        for item in dict(capability_state.get("mcp", {}) or {}).get("servers", [])
+        if str(item.get("name", "")).strip()
+    ]
+    if mcp_servers:
+        lines.append("- MCP servers: " + ", ".join(mcp_servers))
+    if resume_state.get("capability_mismatches"):
+        lines.append(
+            "- Capability mismatches: "
+            + " | ".join(
+                f"{item.get('name','?')}:{item.get('reason','changed')}"
+                for item in resume_state["capability_mismatches"]
+            )
+        )
     lines.append(
         "- Trusted checkpoint sections: "
         + (", ".join(resume_state.get("trusted_sections", [])) or "none")
@@ -285,6 +345,11 @@ def create_checkpoint(agent, task_state, user_message, trigger):
             "instruction_signature": getattr(instruction_selection, "signature", ""),
         },
         "runtime_identity": current_runtime_identity(agent),
+        "capabilities": (
+            agent.capability_runtime.snapshot()
+            if hasattr(agent, "capability_runtime")
+            else {}
+        ),
         # Compatibility fields retained for existing reports and callers.
         "current_goal": str(user_message),
         "completed": list(progress["completed"]),
@@ -356,6 +421,8 @@ def _trusted_sections(status):
         return ["task_contract", "progress"]
     if status == CHECKPOINT_CONTEXT_MISMATCH_STATUS:
         return ["task_contract", "evidence"]
+    if status == CHECKPOINT_CAPABILITY_MISMATCH_STATUS:
+        return ["task_contract", "progress"]
     if status == CHECKPOINT_WORKSPACE_MISMATCH_STATUS:
         return ["task_contract"]
     return []

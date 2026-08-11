@@ -36,6 +36,9 @@ def test_context_manager_assembles_sections_in_expected_order(tmp_path):
     assert metadata["section_order"] == [
         "prefix",
         "instructions",
+        "skill_catalog",
+        "active_skills",
+        "capability_context",
         "task_context",
         "memory",
         "relevant_memory",

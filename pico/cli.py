@@ -52,8 +52,11 @@ HELP_DETAILS = textwrap.dedent(
     Commands:
     /help    Show this help message.
     /memory  Show the agent's distilled working memory.
+    /skills  Show discovered and active Agent Skills.
+    /skill NAME  Activate a Skill explicitly.
+    /mcp     Show MCP server/tool/resource status.
     /session Show the path to the saved session file.
-    /reset   Clear the current session history and memory.
+    /reset   Clear history, memory, active skills, and context state.
     /exit    Exit the agent.
     """
 ).strip()
@@ -298,6 +301,10 @@ def build_agent(args):
     configured_secret_names = _configured_secret_names(args)
     store = SessionStore(workspace.repo_root + "/.pico/sessions")
     model = _build_model_client(args)
+    feature_flags = {
+        "skills": not bool(getattr(args, "disable_skills", False)),
+        "mcp": not bool(getattr(args, "disable_mcp", False)),
+    }
     session_id = args.resume
     if session_id == "latest":
         session_id = store.latest()
@@ -311,6 +318,7 @@ def build_agent(args):
             max_steps=args.max_steps,
             max_new_tokens=args.max_new_tokens,
             secret_env_names=configured_secret_names,
+            feature_flags=feature_flags,
         )
     return Pico(
         model_client=model,
@@ -320,6 +328,7 @@ def build_agent(args):
         max_steps=args.max_steps,
         max_new_tokens=args.max_new_tokens,
         secret_env_names=configured_secret_names,
+        feature_flags=feature_flags,
     )
 
 
@@ -357,6 +366,8 @@ def build_arg_parser():
     parser.add_argument("--ollama-timeout", type=int, default=300, help="Ollama request timeout in seconds.")
     parser.add_argument("--openai-timeout", type=int, default=300, help="OpenAI-compatible request timeout in seconds.")
     parser.add_argument("--resume", default=None, help="Session id to resume or 'latest'.")
+    parser.add_argument("--disable-skills", action="store_true", help="Disable project Agent Skill discovery and activation.")
+    parser.add_argument("--disable-mcp", action="store_true", help="Disable MCP server discovery and external capabilities.")
     parser.add_argument("--approval", choices=("ask", "auto", "never"), default="ask", help="Approval policy for risky tools.")
     parser.add_argument(
         "--secret-env-name",
@@ -410,6 +421,19 @@ def main(argv=None):
             continue
         if user_input == "/memory":
             print(agent.memory_text())
+            continue
+        if user_input == "/skills":
+            print(agent.skills_text())
+            continue
+        if user_input.startswith("/skill "):
+            name = user_input[len("/skill "):].strip()
+            try:
+                print(agent.activate_skill(name))
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+            continue
+        if user_input == "/mcp":
+            print(agent.mcp_text())
             continue
         if user_input == "/session":
             print(agent.session_path)
