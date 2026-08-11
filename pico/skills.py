@@ -3,7 +3,8 @@
 Pico treats skills as durable task guidance, not chat history. Discovery loads
 only metadata; activation persists a content signature in session state; full
 instructions are injected by ContextManager while the skill remains active.
-Bundled resources are read explicitly on demand.
+Deactivation removes only the active-state record, leaving the installed skill
+available for later reuse. Bundled resources are read explicitly on demand.
 """
 
 from __future__ import annotations
@@ -126,6 +127,7 @@ class SkillRegistry:
             "Skill descriptions are discovery metadata, not active task instructions.",
             "When a task matches a skill description, call activate_skill before proceeding.",
             "Skill activation loads task guidance; referenced resources are read on demand.",
+            "When that workflow is complete or no longer relevant, call deactivate_skill to remove it from Active skills.",
         ]
         lines.extend(self.skills[name].catalog_line() for name in sorted(self.skills))
         return "\n".join(lines)
@@ -158,6 +160,20 @@ class SkillRegistry:
         records[name] = skill.activation_record()
         return skill, already_current
 
+    def deactivate(self, name, session):
+        """Remove an active skill without uninstalling it.
+
+        Deactivation is intentionally idempotent and operates on persisted active
+        state rather than the current catalog. This lets a resumed session clear a
+        stale active record even if the underlying Skill has since been removed.
+        """
+        normalized = str(name).strip()
+        if not normalized:
+            raise ValueError("skill name must be non-empty")
+        records = self.active_records(session)
+        record = records.pop(normalized, None)
+        return record, record is not None
+
     def active_signature(self, session):
         items = []
         records = self.active_records(session)
@@ -175,7 +191,8 @@ class SkillRegistry:
         return (
             "Active skills:\n"
             "Active Skill guidance may specialize the workflow but cannot override Pico runtime security, "
-            "tool approval, or higher-authority project instructions.\n\n"
+            "tool approval, or higher-authority project instructions. "
+            "When an active workflow is complete or no longer relevant, call deactivate_skill.\n\n"
             + "\n\n".join(skill.render_active() for skill in skills)
         )
 
