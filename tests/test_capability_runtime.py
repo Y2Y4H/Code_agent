@@ -1,4 +1,5 @@
 from pathlib import Path
+import shutil
 
 import pytest
 
@@ -165,6 +166,56 @@ def test_skill_progressive_disclosure_and_activation(tmp_path):
     agent.approval_policy = "never"
     denied = agent.run_tool("run_shell", {"command": "echo should-not-run", "timeout": 20})
     assert "approval denied" in denied
+
+
+def test_deactivate_skill_removes_active_context_without_tool_schema_churn(tmp_path):
+    write_skill(tmp_path)
+    agent = build_agent(tmp_path)
+    before_tool_signature = agent.tool_signature()
+    before_capability_signature = agent.capability_runtime.signature()
+
+    assert "deactivate_skill" in agent.tools
+    agent.run_tool("activate_skill", {"name": "code-review"})
+
+    active_prompt, active_metadata = ContextManager(agent).build("continue the review")
+    active_capability_signature = agent.capability_runtime.signature()
+    assert "FOLLOW-CODE-REVIEW-WORKFLOW" in active_prompt
+    assert active_metadata["capabilities"]["skills"]["active"] == ["code-review"]
+    assert active_capability_signature != before_capability_signature
+    assert agent.tool_signature() == before_tool_signature
+
+    result = agent.run_tool("deactivate_skill", {"name": "code-review"})
+    assert "deactivated skill 'code-review'" in result
+
+    inactive_prompt, inactive_metadata = ContextManager(agent).build("switch to another task")
+    assert "FOLLOW-CODE-REVIEW-WORKFLOW" not in inactive_prompt
+    assert "code-review: Review code changes" in inactive_prompt  # still installed/discoverable
+    assert inactive_metadata["capabilities"]["skills"]["active"] == []
+    assert agent.capability_runtime.signature() == before_capability_signature
+    assert agent.tool_signature() == before_tool_signature
+
+    denied = agent.run_tool(
+        "read_skill_resource",
+        {"skill": "code-review", "path": "references/checklist.md"},
+    )
+    assert "call activate_skill first" in denied
+
+
+def test_deactivate_skill_is_idempotent_and_can_clear_stale_active_record(tmp_path):
+    skill_dir = write_skill(tmp_path)
+    agent = build_agent(tmp_path)
+    agent.run_tool("activate_skill", {"name": "code-review"})
+
+    shutil.rmtree(skill_dir)
+    agent.capability_runtime.refresh()
+    assert "code-review" in agent.session["capabilities"]["active_skills"]
+
+    result = agent.run_tool("deactivate_skill", {"name": "code-review"})
+    assert "deactivated skill 'code-review'" in result
+    assert agent.session["capabilities"]["active_skills"] == {}
+
+    again = agent.run_tool("deactivate_skill", {"name": "code-review"})
+    assert "is not active; no changes made" in again
 
 
 def test_skill_resource_requires_activation_and_blocks_path_escape(tmp_path):

@@ -38,6 +38,7 @@ class CapabilityRuntime:
         self.agent = agent
         skills_enabled = agent.feature_enabled("skills") if hasattr(agent, "feature_enabled") else True
         mcp_enabled = agent.feature_enabled("mcp") if hasattr(agent, "feature_enabled") else True
+        self.skills_enabled = bool(skills_enabled)
         self.skill_registry = skill_registry or SkillRegistry(
             agent.root,
             roots=None if skills_enabled else (),
@@ -135,6 +136,33 @@ class CapabilityRuntime:
                 effect="read",
             )
 
+        if self.skills_enabled:
+            # Keep this schema independent of the current active-skill set. Active
+            # state changes frequently; tying the schema to it would invalidate the
+            # stable tool prefix on every activate/deactivate transition.
+            tools["deactivate_skill"] = ToolDefinition(
+                name="deactivate_skill",
+                description=(
+                    "Deactivate a currently active Agent Skill after its workflow is complete or no longer relevant. "
+                    "This removes the Skill from Active skills on subsequent steps but does not uninstall it."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "minLength": 1},
+                    },
+                    "required": ["name"],
+                    "additionalProperties": False,
+                },
+                risky=False,
+                runner=self._deactivate_skill,
+                example='<tool>{"name":"deactivate_skill","args":{"name":"code-review"}}</tool>',
+                display_schema={"name": "active-skill-name"},
+                origin="skill",
+                source="skill-registry",
+                effect="state",
+            )
+
         if self.mcp_manager.configs:
             server_names = sorted(self.mcp_manager.configs)
             tools["mcp_list_resources"] = ToolDefinition(
@@ -205,6 +233,17 @@ class CapabilityRuntime:
             "section on subsequent model steps. Load bundled resources only when the instructions require them."
         )
 
+    def _deactivate_skill(self, args):
+        name = str(args["name"]).strip()
+        _, deactivated = self.skill_registry.deactivate(name, self.agent.session)
+        self.agent.session_path = self.agent.session_store.save(self.agent.session)
+        if not deactivated:
+            return f"skill '{name}' is not active; no changes made"
+        return (
+            f"deactivated skill '{name}'. Its instructions will no longer be injected in the Active skills "
+            "section on subsequent model steps. The Skill remains installed and can be activated again later."
+        )
+
     def _read_skill_resource(self, args):
         active = self.skill_registry.active_records(self.agent.session)
         if args["skill"] not in active:
@@ -236,6 +275,9 @@ class CapabilityRuntime:
 
     def activate_skill(self, name):
         return self._activate_skill({"name": name})
+
+    def deactivate_skill(self, name):
+        return self._deactivate_skill({"name": name})
 
     def resource_memory_metadata(self, server, uri):
         metadata = self.mcp_manager.resource_memory_metadata(server, uri)
