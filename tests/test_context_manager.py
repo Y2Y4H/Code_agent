@@ -33,7 +33,18 @@ def test_context_manager_assembles_sections_in_expected_order(tmp_path):
     assert prompt.index("Relevant memory:") < prompt.index("Transcript:")
     assert prompt.index("Transcript:") < prompt.index("Current user request:")
     assert prompt.rstrip().endswith("Current user request:\nWhere is the deploy key?")
-    assert metadata["section_order"] == ["prefix", "memory", "relevant_memory", "history", "current_request"]
+    assert metadata["section_order"] == [
+        "prefix",
+        "instructions",
+        "skill_catalog",
+        "active_skills",
+        "capability_context",
+        "task_context",
+        "memory",
+        "relevant_memory",
+        "history",
+        "current_request",
+    ]
 
 
 def test_context_manager_reduces_relevant_memory_before_history_and_preserves_newer_context(tmp_path):
@@ -65,9 +76,12 @@ def test_context_manager_reduces_relevant_memory_before_history_and_preserves_ne
     for section in ("prefix", "memory", "relevant_memory", "history"):
         assert metadata["sections"][section]["rendered_chars"] <= metadata["sections"][section]["budget_chars"]
 
-    reduction_sections = [entry["section"] for entry in metadata["budget_reductions"]]
-    assert reduction_sections[0] == "relevant_memory"
-    assert reduction_sections
+    # Explicit token caps already fit the unified budget, so no emergency
+    # prompt-time reduction is necessary. History is not sacrificed first.
+    assert not any(
+        entry.get("phase") == "fallback" and entry.get("section") == "history"
+        for entry in metadata["budget_reductions"]
+    )
     assert "RECENT-CONTEXT" in prompt
     assert "OLD-CONTEXT" not in prompt
     assert "keep this request verbatim" in prompt
@@ -101,9 +115,9 @@ def test_context_manager_renders_top_three_episodic_notes_per_note_under_budget(
     ]
     assert len(metadata["relevant_memory"]["rendered_notes"]) == 3
     assert metadata["relevant_memory"]["rendered_count"] == 3
-    assert metadata["relevant_memory"]["rendered_notes"][0].startswith("gamma episodi")
-    assert metadata["relevant_memory"]["rendered_notes"][1].startswith("alpha episodi")
-    assert metadata["relevant_memory"]["rendered_notes"][2].startswith("beta episodi")
+    assert "gamma episodic" in metadata["relevant_memory"]["rendered_notes"][0]
+    assert "alpha episodic" in metadata["relevant_memory"]["rendered_notes"][1]
+    assert "beta episodic" in metadata["relevant_memory"]["rendered_notes"][2]
     relevant_section = prompt.split("Relevant memory:\n", 1)[1].split("\n\nTranscript:", 1)[0]
     assert len([line for line in relevant_section.splitlines() if line.startswith("- ")]) == 3
     assert "alpha episodi" in relevant_section
@@ -136,7 +150,7 @@ def test_context_manager_preserves_current_request_when_over_budget(tmp_path):
     assert metadata["current_request"]["rendered_chars"] == len(request)
 
 
-def test_context_manager_collapses_older_duplicate_reads_into_one_summary_line(tmp_path):
+def test_context_manager_keeps_active_duplicate_reads_lossless_when_budget_allows(tmp_path):
     file_path = tmp_path / "sample.txt"
     file_path.write_text("alpha\nbeta\n", encoding="utf-8")
     agent = build_agent(tmp_path, [])
@@ -167,14 +181,13 @@ def test_context_manager_collapses_older_duplicate_reads_into_one_summary_line(t
     prompt, metadata = ContextManager(agent).build("check the file")
     transcript = prompt.split("\n\nTranscript:\n", 1)[1].split("\n\nCurrent user request:", 1)[0]
 
-    assert transcript.count("[tool:read_file]") == 0
-    assert "sample.txt -> alpha | beta" in transcript
-    assert metadata["history"]["older_entries_count"] == 1
-    assert metadata["history"]["collapsed_duplicate_reads"] == 1
-    assert metadata["history"]["reused_file_summary_count"] == 1
+    assert transcript.count("[tool:read_file]") == 2
+    assert "# sample.txt" in transcript
+    assert metadata["history"]["render_mode"] == "lossless"
+    assert metadata["history"]["collapsed_duplicate_reads"] == 0
 
 
-def test_context_manager_summarizes_older_tool_output_into_one_line(tmp_path):
+def test_context_manager_keeps_active_shell_output_lossless_when_budget_allows(tmp_path):
     agent = build_agent(tmp_path, [])
     agent.record(
         {
@@ -199,10 +212,10 @@ def test_context_manager_summarizes_older_tool_output_into_one_line(tmp_path):
     prompt, metadata = ContextManager(agent).build("check failures")
     transcript = prompt.split("\n\nTranscript:\n", 1)[1].split("\n\nCurrent user request:", 1)[0]
 
-    assert 'pytest -q -> FAIL test_one | FAIL test_two | FAIL test_three' in transcript
-    assert "FAIL test_four" not in transcript
-    assert metadata["history"]["summarized_tool_count"] == 1
-    assert metadata["history"]["reused_file_summary_count"] == 0
+    assert '[tool:run_shell] {"command": "pytest -q"}' in transcript
+    assert "FAIL test_four" in transcript
+    assert metadata["history"]["render_mode"] == "lossless"
+    assert metadata["history"]["summarized_tool_count"] == 0
 
 
 def test_context_manager_relevant_memory_can_mix_durable_notes(tmp_path):

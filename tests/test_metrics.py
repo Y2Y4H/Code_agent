@@ -32,6 +32,7 @@ def test_provider_profile_loads_project_env_before_reading_deepseek_config(tmp_p
             [
                 "PICO_DEEPSEEK_API_KEY=sk-project-deepseek",
                 "PICO_DEEPSEEK_MODEL=deepseek-v4-pro",
+                "PICO_DEEPSEEK_API_FORMAT=anthropic",
                 "PICO_DEEPSEEK_API_BASE=https://api.deepseek.com/anthropic",
             ]
         )
@@ -54,6 +55,7 @@ def test_provider_profile_loads_project_env_before_reading_deepseek_config(tmp_p
     assert profile["api_key"] == "sk-project-deepseek"
     assert profile["model"] == "deepseek-v4-pro"
     assert profile["base_url"] == "https://api.deepseek.com/anthropic"
+    assert profile["client_type"] == "anthropic"
 
 
 def test_provider_profile_uses_right_codes_shared_key_for_gpt(tmp_path, monkeypatch):

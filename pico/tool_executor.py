@@ -22,6 +22,9 @@ def _metadata(
     workspace_changed=False,
     workspace_fingerprint="",
     diff_summary=None,
+    capability_origin="local",
+    capability_source="builtin",
+    capability_effect="read",
 ):
     result = {
         "tool_status": tool_status,
@@ -32,6 +35,9 @@ def _metadata(
         "affected_paths": list(affected_paths or []),
         "workspace_changed": bool(workspace_changed),
         "diff_summary": list(diff_summary or []),
+        "capability_origin": str(capability_origin),
+        "capability_source": str(capability_source),
+        "capability_effect": str(capability_effect),
     }
     if workspace_fingerprint:
         result["workspace_fingerprint"] = workspace_fingerprint
@@ -94,6 +100,10 @@ class ToolExecutor:
                 ),
             ))
 
+        capability_origin = str(getattr(tool, "origin", "local"))
+        capability_source = str(getattr(tool, "source", "builtin"))
+        capability_effect = str(getattr(tool, "effect", "read"))
+
         try:
             args = agent.validate_tool(name, args)
         except Exception as exc:
@@ -110,6 +120,9 @@ class ToolExecutor:
                     security_event_type=security_event_type,
                     risk_level="high" if tool["risky"] else "low",
                     read_only=not tool["risky"],
+                    capability_origin=capability_origin,
+                    capability_source=capability_source,
+                    capability_effect=capability_effect,
                 ),
             ))
 
@@ -121,6 +134,9 @@ class ToolExecutor:
                     tool_error_code="repeated_identical_call",
                     risk_level="high" if tool["risky"] else "low",
                     read_only=not tool["risky"],
+                    capability_origin=capability_origin,
+                    capability_source=capability_source,
+                    capability_effect=capability_effect,
                 ),
             ))
 
@@ -133,14 +149,18 @@ class ToolExecutor:
                     security_event_type="read_only_block" if agent.read_only else "approval_denied",
                     risk_level="high",
                     read_only=False,
+                    capability_origin=capability_origin,
+                    capability_source=capability_source,
+                    capability_effect=capability_effect,
                 ),
             ))
 
-        before_snapshot = agent.capture_workspace_snapshot() if tool["risky"] else {}
+        track_workspace = bool(tool["risky"] and capability_origin == "local")
+        before_snapshot = agent.capture_workspace_snapshot() if track_workspace else {}
         after_snapshot = before_snapshot
         try:
             content = clip(tool["run"](args))
-            after_snapshot = agent.capture_workspace_snapshot() if tool["risky"] else before_snapshot
+            after_snapshot = agent.capture_workspace_snapshot() if track_workspace else before_snapshot
             affected_paths, diff_summary = agent.diff_workspace_snapshots(before_snapshot, after_snapshot)
             workspace_changed = bool(affected_paths)
             tool_status = "ok"
@@ -154,7 +174,6 @@ class ToolExecutor:
                 elif exit_code != 0:
                     tool_status = "error"
                     tool_error_code = "tool_failed"
-            agent.update_memory_after_tool(name, args, content)
             metadata = _metadata(
                 tool_status,
                 tool_error_code=tool_error_code,
@@ -164,11 +183,13 @@ class ToolExecutor:
                 workspace_changed=workspace_changed,
                 workspace_fingerprint=agent.workspace.fingerprint(),
                 diff_summary=diff_summary,
+                capability_origin=capability_origin,
+                capability_source=capability_source,
+                capability_effect=capability_effect,
             )
-            agent.record_process_note_for_tool(name, metadata)
             return finish(ToolExecutionResult(content=content, metadata=metadata))
         except Exception as exc:
-            after_snapshot = agent.capture_workspace_snapshot() if tool["risky"] else before_snapshot
+            after_snapshot = agent.capture_workspace_snapshot() if track_workspace else before_snapshot
             affected_paths, diff_summary = agent.diff_workspace_snapshots(before_snapshot, after_snapshot)
             workspace_changed = bool(affected_paths)
             security_event_type = "path_escape" if "path escapes workspace" in str(exc) else ""
@@ -182,6 +203,8 @@ class ToolExecutor:
                 workspace_changed=workspace_changed,
                 workspace_fingerprint=agent.workspace.fingerprint(),
                 diff_summary=diff_summary,
+                capability_origin=capability_origin,
+                capability_source=capability_source,
+                capability_effect=capability_effect,
             )
-            agent.record_process_note_for_tool(name, metadata)
             return finish(ToolExecutionResult(content=f"error: tool {name} failed: {exc}", metadata=metadata))

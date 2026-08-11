@@ -5,7 +5,12 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 import pico as pico_pkg
+from pico.checkpoint import CHECKPOINT_SCHEMA_VERSION
+from pico.model_types import ModelRequest
+
 from pico import (
     AnthropicCompatibleModelClient,
     FakeModelClient,
@@ -620,6 +625,263 @@ def test_anthropic_compatible_client_extracts_first_text_block():
     assert result == "<final>ok</final>"
 
 
+
+
+def test_anthropic_compatible_client_concatenates_text_blocks_and_records_metadata():
+    class FakeResponse:
+        headers = {"Content-Type": "application/json"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self):
+            return json.dumps(
+                {
+                    "id": "msg_123",
+                    "model": "claude-sonnet-4-6",
+                    "content": [
+                        {"type": "thinking", "thinking": "summary"},
+                        {"type": "text", "text": "<final>"},
+                        {"type": "text", "text": "ok</final>"},
+                    ],
+                    "stop_reason": "end_turn",
+                    "usage": {
+                        "input_tokens": 100,
+                        "output_tokens": 20,
+                        "cache_read_input_tokens": 5,
+                    },
+                }
+            ).encode("utf-8")
+
+    client = AnthropicCompatibleModelClient(
+        model="claude-sonnet-4-6",
+        base_url="https://example.test/v1",
+        api_key="sk-test",
+        temperature=0.2,
+        timeout=30,
+    )
+
+    with patch("urllib.request.urlopen", return_value=FakeResponse()):
+        response = client.complete_response(
+            ModelRequest(prompt="hello", max_new_tokens=512)
+        )
+
+    assert response.text == "<final>ok</final>"
+    assert response.response_id == "msg_123"
+    assert response.finish_reason == "end_turn"
+    assert response.usage.input_tokens == 100
+    assert response.usage.output_tokens == 20
+    assert response.usage.total_tokens == 120
+    assert response.usage.cached_tokens == 5
+    assert response.provider_metadata["content_types"] == ["thinking", "text", "text"]
+
+
+def test_anthropic_compatible_client_reports_thinking_only_max_tokens():
+    class FakeResponse:
+        headers = {"Content-Type": "application/json"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self):
+            return json.dumps(
+                {
+                    "id": "msg_thinking_only",
+                    "content": [
+                        {"type": "thinking", "thinking": "still reasoning"},
+                    ],
+                    "stop_reason": "max_tokens",
+                    "usage": {"input_tokens": 100, "output_tokens": 512},
+                }
+            ).encode("utf-8")
+
+    client = AnthropicCompatibleModelClient(
+        model="deepseek-v4-pro",
+        base_url="https://api.deepseek.com/anthropic",
+        api_key="sk-test",
+        temperature=0.2,
+        timeout=30,
+    )
+
+    with patch("urllib.request.urlopen", return_value=FakeResponse()):
+        try:
+            client.complete("hello", 512)
+        except RuntimeError as exc:
+            message = str(exc)
+        else:
+            raise AssertionError("expected max_tokens response error")
+
+    assert "stop_reason=max_tokens" in message
+    assert "thinking" in message
+    assert "--max-new-tokens" in message
+
+
+def test_anthropic_compatible_client_normalizes_tool_use_to_model_response():
+    class FakeResponse:
+        headers = {"Content-Type": "application/json"}
+
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def read(self):
+            return json.dumps({
+                "id": "msg_tool",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_123",
+                    "name": "read_file",
+                    "input": {"path": "README.md"},
+                }],
+                "stop_reason": "tool_use",
+            }).encode("utf-8")
+
+    client = AnthropicCompatibleModelClient(
+        model="claude-sonnet-4-6",
+        base_url="https://example.test/v1",
+        api_key="sk-test",
+        temperature=0.2,
+        timeout=30,
+    )
+
+    with patch("urllib.request.urlopen", return_value=FakeResponse()):
+        response = client.complete_response(ModelRequest("hello", 512))
+
+    assert response.tool_calls[0].call_id == "toolu_123"
+    assert response.tool_calls[0].name == "read_file"
+    assert response.tool_calls[0].arguments == {"path": "README.md"}
+    assert response.finish_reason == "tool_use"
+    assert client.supports_native_tools is False
+
+def test_anthropic_compatible_client_can_disable_thinking_in_payload():
+    captured = {}
+
+    class FakeResponse:
+        headers = {"Content-Type": "application/json"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self):
+            return json.dumps(
+                {
+                    "content": [{"type": "text", "text": "<final>ok</final>"}],
+                    "stop_reason": "end_turn",
+                }
+            ).encode("utf-8")
+
+    def fake_urlopen(request, timeout):
+        captured["body"] = json.loads(request.data.decode("utf-8"))
+        return FakeResponse()
+
+    client = AnthropicCompatibleModelClient(
+        model="deepseek-v4-pro",
+        base_url="https://api.deepseek.com/anthropic",
+        api_key="sk-test",
+        temperature=0.2,
+        timeout=30,
+        thinking={"type": "disabled"},
+    )
+
+    with patch("urllib.request.urlopen", fake_urlopen):
+        assert client.complete("hello", 512) == "<final>ok</final>"
+
+    assert captured["body"]["thinking"] == {"type": "disabled"}
+
+
+def test_openai_chat_completions_client_normalizes_deepseek_style_response():
+    captured = {}
+
+    class FakeResponse:
+        headers = {"Content-Type": "application/json"}
+
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def read(self):
+            return json.dumps({
+                "id": "chatcmpl-1",
+                "model": "deepseek-v4-pro",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "reasoning_content": "private reasoning",
+                        "content": "<final>ok</final>",
+                    },
+                    "finish_reason": "stop",
+                }],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 4,
+                    "total_tokens": 14,
+                },
+            }).encode("utf-8")
+
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["body"] = json.loads(request.data.decode("utf-8"))
+        return FakeResponse()
+
+    client = OpenAICompatibleModelClient(
+        model="deepseek-v4-pro",
+        base_url="https://api.deepseek.com",
+        api_key="sk-test",
+        temperature=0.2,
+        timeout=30,
+        api_style="chat_completions",
+        extra_body={"thinking": {"type": "disabled"}},
+    )
+
+    with patch("urllib.request.urlopen", fake_urlopen):
+        response = client.complete_response(ModelRequest("hello", 512))
+
+    assert captured["url"] == "https://api.deepseek.com/chat/completions"
+    assert captured["body"]["messages"] == [{"role": "user", "content": "hello"}]
+    assert captured["body"]["thinking"] == {"type": "disabled"}
+    assert response.text == "<final>ok</final>"
+    assert response.response_id == "chatcmpl-1"
+    assert response.usage.input_tokens == 10
+    assert response.provider_metadata["api_style"] == "chat_completions"
+    assert client.supports_native_tools is False
+
+
+def test_anthropic_compatible_vendor_extensions_use_generic_extra_body():
+    captured = {}
+
+    class FakeResponse:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def read(self):
+            return json.dumps({
+                "id": "msg-1",
+                "content": [{"type": "text", "text": "<final>ok</final>"}],
+                "stop_reason": "end_turn",
+            }).encode("utf-8")
+
+    def fake_urlopen(request, timeout):
+        captured["body"] = json.loads(request.data.decode("utf-8"))
+        return FakeResponse()
+
+    client = AnthropicCompatibleModelClient(
+        model="deepseek-v4-pro",
+        base_url="https://api.deepseek.com/anthropic",
+        api_key="sk-test",
+        temperature=0.2,
+        timeout=30,
+        extra_body={"thinking": {"type": "disabled"}},
+    )
+
+    with patch("urllib.request.urlopen", fake_urlopen):
+        assert client.complete("hello", 512) == "<final>ok</final>"
+
+    assert captured["body"]["thinking"] == {"type": "disabled"}
+
 def test_build_agent_uses_openai_provider_and_model_override(tmp_path):
     args = type(
         "Args",
@@ -711,10 +973,11 @@ def test_build_arg_parser_accepts_anthropic_provider(tmp_path):
     assert args.provider == "anthropic"
 
 
-def test_build_arg_parser_accepts_deepseek_provider(tmp_path):
-    args = pico_pkg.build_arg_parser().parse_args(["--cwd", str(tmp_path), "--provider", "deepseek"])
-
-    assert args.provider == "deepseek"
+def test_provider_choices_are_protocol_adapters_only():
+    assert pico_pkg.cli.PROVIDER_CHOICES == ("ollama", "openai", "anthropic")
+    args = type("Args", (), {"provider": "deepseek"})()
+    with pytest.raises(ValueError, match="model vendor"):
+        pico_pkg.cli._effective_provider(args)
 
 
 def test_build_agent_uses_project_env_provider_when_cli_omitted(tmp_path):
@@ -739,7 +1002,7 @@ def test_build_agent_uses_project_env_provider_when_cli_omitted(tmp_path):
             side_effect=AssertionError("ollama client should not be used"),
         ), patch(
             "pico.cli.AnthropicCompatibleModelClient",
-            side_effect=AssertionError("deepseek client should not be used"),
+            side_effect=AssertionError("anthropic client should not be used"),
         ), patch("pico.cli.OpenAICompatibleModelClient") as mock_openai:
             fake_client = mock_openai.return_value
             agent = pico_pkg.build_agent(args)
@@ -751,43 +1014,36 @@ def test_build_agent_uses_project_env_provider_when_cli_omitted(tmp_path):
     assert agent.model_client is fake_client
 
 
-def test_build_agent_prefers_cli_provider_over_project_env_provider(tmp_path):
+def test_build_agent_prefers_cli_protocol_over_project_env_provider(tmp_path):
     (tmp_path / ".env").write_text(
-        "\n".join(
-            [
-                "PICO_PROVIDER=openai",
-                "PICO_OPENAI_API_KEY=sk-project-openai",
-                "PICO_DEEPSEEK_API_BASE=https://api.deepseek.com/anthropic",
-                "PICO_DEEPSEEK_API_KEY=sk-project-deepseek",
-                "PICO_DEEPSEEK_MODEL=deepseek-v4-pro",
-            ]
-        )
-        + "\n",
+        "\n".join([
+            "PICO_PROVIDER=openai",
+            "PICO_OPENAI_API_KEY=sk-project-openai",
+            "PICO_ANTHROPIC_API_BASE=https://api.deepseek.com/anthropic",
+            "PICO_ANTHROPIC_API_KEY=sk-project-deepseek",
+            "PICO_ANTHROPIC_MODEL=deepseek-v4-pro",
+            'PICO_ANTHROPIC_EXTRA_BODY_JSON={"thinking":{"type":"disabled"}}',
+        ]) + "\n",
         encoding="utf-8",
     )
     args = pico_pkg.build_arg_parser().parse_args(
-        ["--cwd", str(tmp_path), "--provider", "deepseek"]
+        ["--cwd", str(tmp_path), "--provider", "anthropic"]
     )
 
     with patch.dict(os.environ, {}, clear=True):
-        with patch(
-            "pico.cli.OllamaModelClient",
-            side_effect=AssertionError("ollama client should not be used"),
-        ), patch(
-            "pico.cli.OpenAICompatibleModelClient",
-            side_effect=AssertionError("openai client should not be used"),
-        ), patch("pico.cli.AnthropicCompatibleModelClient") as mock_anthropic:
+        with patch("pico.cli.OllamaModelClient", side_effect=AssertionError("ollama client should not be used")), \
+             patch("pico.cli.OpenAICompatibleModelClient", side_effect=AssertionError("openai client should not be used")), \
+             patch("pico.cli.AnthropicCompatibleModelClient") as mock_anthropic:
             fake_client = mock_anthropic.return_value
             agent = pico_pkg.build_agent(args)
 
-    mock_anthropic.assert_called_once()
     assert mock_anthropic.call_args.kwargs["model"] == "deepseek-v4-pro"
     assert mock_anthropic.call_args.kwargs["base_url"] == "https://api.deepseek.com/anthropic"
     assert mock_anthropic.call_args.kwargs["api_key"] == "sk-project-deepseek"
+    assert mock_anthropic.call_args.kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
     assert agent.model_client is fake_client
 
-
-def test_build_agent_uses_anthropic_provider_and_openai_key_fallback(tmp_path):
+def test_build_agent_uses_anthropic_protocol_key_only(tmp_path):
     args = type(
         "Args",
         (),
@@ -812,7 +1068,7 @@ def test_build_agent_uses_anthropic_provider_and_openai_key_fallback(tmp_path):
     with patch.dict(
         os.environ,
         {
-            "OPENAI_API_KEY": "sk-openai-fallback",
+            "ANTHROPIC_API_KEY": "sk-anthropic",
         },
         clear=True,
     ):
@@ -829,7 +1085,7 @@ def test_build_agent_uses_anthropic_provider_and_openai_key_fallback(tmp_path):
     mock_anthropic.assert_called_once()
     assert mock_anthropic.call_args.kwargs["model"] == "claude-sonnet-4-5-20250929"
     assert mock_anthropic.call_args.kwargs["base_url"] == "https://www.right.codes/claude/v1"
-    assert mock_anthropic.call_args.kwargs["api_key"] == "sk-openai-fallback"
+    assert mock_anthropic.call_args.kwargs["api_key"] == "sk-anthropic"
     assert agent.model_client is fake_client
 
 
@@ -848,105 +1104,74 @@ def test_build_agent_uses_anthropic_default_model_when_env_is_missing(tmp_path):
     assert mock_anthropic.call_args.kwargs["model"] == "claude-sonnet-4-6"
 
 
-def test_build_agent_uses_deepseek_provider_and_env_configuration(tmp_path):
+def test_build_agent_routes_deepseek_openai_format_through_openai_client(tmp_path):
     (tmp_path / ".env").write_text(
-        "\n".join(
-            [
-                "PICO_DEEPSEEK_API_BASE=https://api.deepseek.com/anthropic",
-                "PICO_DEEPSEEK_API_KEY=sk-project-deepseek",
-                "PICO_DEEPSEEK_MODEL=deepseek-v4-pro",
-            ]
-        )
-        + "\n",
+        "\n".join([
+            "PICO_PROVIDER=openai",
+            "PICO_OPENAI_API_STYLE=chat_completions",
+            "PICO_OPENAI_API_BASE=https://api.deepseek.com",
+            "PICO_OPENAI_API_KEY=sk-project-deepseek",
+            "PICO_OPENAI_MODEL=deepseek-v4-pro",
+            'PICO_OPENAI_EXTRA_BODY_JSON={"thinking":{"type":"disabled"}}',
+        ]) + "\n",
         encoding="utf-8",
     )
-    args = type(
-        "Args",
-        (),
-        {
-            "cwd": str(tmp_path),
-            "provider": "deepseek",
-            "model": None,
-            "base_url": None,
-            "host": "http://127.0.0.1:11434",
-            "ollama_timeout": 300,
-            "openai_timeout": 300,
-            "temperature": 0.2,
-            "top_p": 0.9,
-            "resume": None,
-            "approval": "ask",
-            "secret_env_names": [],
-            "max_steps": 6,
-            "max_new_tokens": 512,
-        },
-    )()
+    args = pico_pkg.build_arg_parser().parse_args(["--cwd", str(tmp_path)])
 
-    with patch.dict(
-        os.environ,
-        {
-            "DEEPSEEK_API_BASE": "https://legacy.deepseek.example/anthropic",
-            "DEEPSEEK_API_KEY": "sk-legacy-deepseek",
-            "DEEPSEEK_MODEL": "legacy-deepseek-model",
-            "ANTHROPIC_API_KEY": "sk-anthropic",
-            "OPENAI_API_KEY": "sk-openai",
-        },
-        clear=True,
-    ):
-        with patch(
-            "pico.cli.OllamaModelClient",
-            side_effect=AssertionError("ollama client should not be used"),
-        ), patch(
-            "pico.cli.OpenAICompatibleModelClient",
-            side_effect=AssertionError("openai client should not be used"),
-        ), patch("pico.cli.AnthropicCompatibleModelClient") as mock_anthropic:
-            fake_client = mock_anthropic.return_value
-            agent = pico_pkg.build_agent(args)
+    with patch.dict(os.environ, {}, clear=True), \
+         patch("pico.cli.OllamaModelClient", side_effect=AssertionError("ollama client should not be used")), \
+         patch("pico.cli.AnthropicCompatibleModelClient", side_effect=AssertionError("anthropic client should not be used")), \
+         patch("pico.cli.OpenAICompatibleModelClient") as mock_openai:
+        fake_client = mock_openai.return_value
+        agent = pico_pkg.build_agent(args)
 
-    mock_anthropic.assert_called_once()
+    assert mock_openai.call_args.kwargs["model"] == "deepseek-v4-pro"
+    assert mock_openai.call_args.kwargs["base_url"] == "https://api.deepseek.com"
+    assert mock_openai.call_args.kwargs["api_key"] == "sk-project-deepseek"
+    assert mock_openai.call_args.kwargs["api_style"] == "chat_completions"
+    assert mock_openai.call_args.kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert agent.model_client is fake_client
+
+
+def test_build_agent_routes_deepseek_anthropic_format_through_anthropic_client(tmp_path):
+    (tmp_path / ".env").write_text(
+        "\n".join([
+            "PICO_PROVIDER=anthropic",
+            "PICO_ANTHROPIC_API_BASE=https://api.deepseek.com/anthropic",
+            "PICO_ANTHROPIC_API_KEY=sk-project-deepseek",
+            "PICO_ANTHROPIC_MODEL=deepseek-v4-pro",
+            'PICO_ANTHROPIC_EXTRA_BODY_JSON={"thinking":{"type":"disabled"}}',
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    args = pico_pkg.build_arg_parser().parse_args(["--cwd", str(tmp_path)])
+
+    with patch.dict(os.environ, {}, clear=True), \
+         patch("pico.cli.OllamaModelClient", side_effect=AssertionError("ollama client should not be used")), \
+         patch("pico.cli.OpenAICompatibleModelClient", side_effect=AssertionError("openai client should not be used")), \
+         patch("pico.cli.AnthropicCompatibleModelClient") as mock_anthropic:
+        fake_client = mock_anthropic.return_value
+        agent = pico_pkg.build_agent(args)
+
     assert mock_anthropic.call_args.kwargs["model"] == "deepseek-v4-pro"
     assert mock_anthropic.call_args.kwargs["base_url"] == "https://api.deepseek.com/anthropic"
     assert mock_anthropic.call_args.kwargs["api_key"] == "sk-project-deepseek"
+    assert mock_anthropic.call_args.kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
     assert agent.model_client is fake_client
 
 
-def test_build_agent_uses_deepseek_default_model_when_env_is_missing(tmp_path):
-    args = pico_pkg.build_arg_parser().parse_args(["--cwd", str(tmp_path), "--provider", "deepseek"])
-
-    with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-deepseek"}, clear=True):
-        with patch("pico.cli.AnthropicCompatibleModelClient") as mock_anthropic:
-            pico_pkg.build_agent(args)
-
-    assert mock_anthropic.call_args.kwargs["model"] == "deepseek-v4-pro"
-    assert mock_anthropic.call_args.kwargs["base_url"] == "https://api.deepseek.com/anthropic"
-
-
-def test_build_agent_uses_deepseek_provider_by_default(tmp_path):
+def test_build_agent_uses_ollama_provider_by_default(tmp_path):
     args = pico_pkg.build_arg_parser().parse_args(["--cwd", str(tmp_path)])
 
-    with patch.dict(
-        os.environ,
-        {
-            "DEEPSEEK_API_BASE": "https://api.deepseek.com/anthropic",
-            "DEEPSEEK_API_KEY": "sk-test",
-        },
-        clear=False,
-    ):
-        with patch(
-            "pico.cli.OllamaModelClient",
-            side_effect=AssertionError("ollama client should not be used"),
-        ), patch(
-            "pico.cli.OpenAICompatibleModelClient",
-            side_effect=AssertionError("openai client should not be used"),
-        ), patch("pico.cli.AnthropicCompatibleModelClient") as mock_anthropic:
-            fake_client = mock_anthropic.return_value
-            agent = pico_pkg.build_agent(args)
+    with patch.dict(os.environ, {}, clear=True), \
+         patch("pico.cli.OpenAICompatibleModelClient", side_effect=AssertionError("openai client should not be used")), \
+         patch("pico.cli.AnthropicCompatibleModelClient", side_effect=AssertionError("anthropic client should not be used")), \
+         patch("pico.cli.OllamaModelClient") as mock_ollama:
+        fake_client = mock_ollama.return_value
+        agent = pico_pkg.build_agent(args)
 
-    mock_anthropic.assert_called_once()
-    assert mock_anthropic.call_args.kwargs["model"] == "deepseek-v4-pro"
-    assert mock_anthropic.call_args.kwargs["base_url"] == "https://api.deepseek.com/anthropic"
-    assert mock_anthropic.call_args.kwargs["api_key"] == "sk-test"
+    assert mock_ollama.call_args.kwargs["model"] == "qwen3.5:4b"
     assert agent.model_client is fake_client
-
 
 def test_successful_run_persists_run_artifacts_and_stop_reason(tmp_path):
     (tmp_path / "hello.txt").write_text("alpha\nbeta\n", encoding="utf-8")
@@ -1110,7 +1335,7 @@ def test_agent_creates_checkpoint_when_context_reduction_happens_and_artifacts_o
     checkpoint_state = agent.session["checkpoints"]
     checkpoint = checkpoint_state["items"][checkpoint_state["current_id"]]
     assert checkpoint["checkpoint_id"] == checkpoint_state["current_id"]
-    assert checkpoint["schema_version"] == "phase1-v1"
+    assert checkpoint["schema_version"] == CHECKPOINT_SCHEMA_VERSION
     assert checkpoint["current_goal"] == "Resume the long task"
     assert checkpoint["key_files"] == []
     assert checkpoint["current_blocker"] == ""
@@ -1142,7 +1367,7 @@ def test_resume_prompt_uses_checkpoint_state_not_just_history(tmp_path):
             "ckpt_manual": {
                 "checkpoint_id": "ckpt_manual",
                 "parent_checkpoint_id": "",
-                "schema_version": "phase1-v1",
+                "schema_version": CHECKPOINT_SCHEMA_VERSION,
                 "created_at": "2026-04-14T09:00:00+00:00",
                 "current_goal": "Fix failing resume flow",
                 "completed": ["Read runtime.py"],
@@ -1170,7 +1395,7 @@ def test_resume_prompt_uses_checkpoint_state_not_just_history(tmp_path):
 
     prompt = resumed.model_client.prompts[-1]
     assert "Task checkpoint:" in prompt
-    assert "Current goal: Fix failing resume flow" in prompt
+    assert "Objective: Fix failing resume flow" in prompt
     assert "Current blocker: Need to re-anchor stale file facts" in prompt
     assert "Next step: Re-read runtime.py and refresh the checkpoint" in prompt
 
@@ -1187,7 +1412,7 @@ def test_resume_invalidates_stale_file_summaries_and_marks_partial_stale(tmp_pat
             "ckpt_stale": {
                 "checkpoint_id": "ckpt_stale",
                 "parent_checkpoint_id": "",
-                "schema_version": "phase1-v1",
+                "schema_version": CHECKPOINT_SCHEMA_VERSION,
                 "created_at": "2026-04-14T09:00:00+00:00",
                 "current_goal": "Fix stale summary handling",
                 "completed": [],
@@ -1244,7 +1469,7 @@ def test_resume_marks_workspace_mismatch_when_checkpoint_runtime_identity_is_sta
             "ckpt_workspace": {
                 "checkpoint_id": "ckpt_workspace",
                 "parent_checkpoint_id": "",
-                "schema_version": "phase1-v1",
+                "schema_version": CHECKPOINT_SCHEMA_VERSION,
                 "created_at": "2026-04-14T09:00:00+00:00",
                 "current_goal": "Continue after drift",
                 "completed": [],
@@ -1364,7 +1589,7 @@ def test_freshness_mismatch_creates_checkpoint_before_model_completion(tmp_path)
             "ckpt_freshness": {
                 "checkpoint_id": "ckpt_freshness",
                 "parent_checkpoint_id": "",
-                "schema_version": "phase1-v1",
+                "schema_version": CHECKPOINT_SCHEMA_VERSION,
                 "created_at": "2026-04-14T09:00:00+00:00",
                 "current_goal": "Handle freshness mismatch",
                 "completed": [],
@@ -1427,7 +1652,7 @@ def test_resume_records_runtime_identity_mismatch_fields_in_metadata_and_trace(t
             "ckpt_identity": {
                 "checkpoint_id": "ckpt_identity",
                 "parent_checkpoint_id": "",
-                "schema_version": "phase1-v1",
+                "schema_version": CHECKPOINT_SCHEMA_VERSION,
                 "created_at": "2026-04-14T09:00:00+00:00",
                 "current_goal": "Resume with a different runtime identity",
                 "completed": [],
@@ -1671,7 +1896,7 @@ def test_agent_records_model_cache_metadata_in_last_prompt_metadata(tmp_path):
     assert agent.last_prompt_metadata["prompt_cache_key"] == agent.last_prompt_metadata["prefix_hash"]
 
 
-def test_recent_transcript_entries_stay_richer_than_older_ones(tmp_path):
+def test_active_transcript_stays_lossless_when_unified_budget_has_room(tmp_path):
     agent = build_agent(tmp_path, ["<final>Done.</final>"])
     old_text = "OLD-" + ("A" * 320)
     recent_text = "RECENT-" + ("B" * 320)
@@ -1690,7 +1915,8 @@ def test_recent_transcript_entries_stay_richer_than_older_ones(tmp_path):
     prompt = agent.model_client.prompts[-1]
 
     assert recent_text in prompt
-    assert old_text not in prompt
+    assert old_text in prompt
+    assert agent.last_prompt_metadata["history"]["render_mode"] == "lossless"
 
 
 def test_public_api_exports_resolve_through_package_path():
@@ -1736,3 +1962,135 @@ def test_module_execution_help_works():
 
     assert result.returncode == 0
     assert "usage:" in result.stdout.lower()
+
+
+def test_openai_chat_completions_normalizes_structured_tool_calls():
+    class FakeResponse:
+        headers = {"Content-Type": "application/json"}
+
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def read(self):
+            return json.dumps({
+                "id": "chatcmpl-tool",
+                "model": "deepseek-v4-pro",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path":"README.md"}',
+                            },
+                        }],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+            }).encode("utf-8")
+
+    client = OpenAICompatibleModelClient(
+        model="deepseek-v4-pro",
+        base_url="https://api.deepseek.com",
+        api_key="sk-test",
+        temperature=0.2,
+        timeout=30,
+        api_style="chat_completions",
+    )
+
+    with patch("urllib.request.urlopen", return_value=FakeResponse()):
+        response = client.complete_response(ModelRequest("inspect", 512))
+
+    assert response.tool_calls[0].call_id == "call_1"
+    assert response.tool_calls[0].name == "read_file"
+    assert response.tool_calls[0].arguments == {"path": "README.md"}
+    assert response.finish_reason == "tool_calls"
+    assert client.supports_native_tools is False
+
+
+def test_extra_body_cannot_override_protocol_owned_fields():
+    client = OpenAICompatibleModelClient(
+        model="m",
+        base_url="https://example.test",
+        api_key="k",
+        temperature=0.2,
+        timeout=30,
+        api_style="chat_completions",
+        extra_body={"model": "override"},
+    )
+    with pytest.raises(ValueError, match="protocol-owned"):
+        client.complete_response(ModelRequest("hello", 20))
+
+
+def test_anthropic_tool_use_emits_provider_neutral_tool_events():
+    class FakeResponse:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def read(self):
+            return json.dumps({
+                "id": "msg_tool_events",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_7",
+                    "name": "read_file",
+                    "input": {"path": "README.md"},
+                }],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 5, "output_tokens": 2},
+            }).encode("utf-8")
+
+    client = AnthropicCompatibleModelClient(
+        model="m",
+        base_url="https://example.test/v1",
+        api_key="k",
+        temperature=0.2,
+        timeout=30,
+    )
+    events = []
+    with patch("urllib.request.urlopen", return_value=FakeResponse()):
+        response = client.complete_response(ModelRequest("hello", 20), on_event=events.append)
+
+    names = [type(event).__name__ for event in events]
+    assert response.tool_calls[0].call_id == "toolu_7"
+    assert names == [
+        "ResponseStarted",
+        "ToolCallStarted",
+        "ToolCallCompleted",
+        "UsageUpdated",
+        "ResponseCompleted",
+    ]
+
+
+def test_openai_chat_completions_reports_reasoning_only_length_exhaustion():
+    class FakeResponse:
+        headers = {"Content-Type": "application/json"}
+
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def read(self):
+            return json.dumps({
+                "id": "chatcmpl-thinking",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "reasoning_content": "still thinking",
+                        "content": None,
+                    },
+                    "finish_reason": "length",
+                }],
+            }).encode("utf-8")
+
+    client = OpenAICompatibleModelClient(
+        model="deepseek-v4-pro",
+        base_url="https://api.deepseek.com",
+        api_key="sk-test",
+        temperature=0.2,
+        timeout=30,
+        api_style="chat_completions",
+    )
+
+    with patch("urllib.request.urlopen", return_value=FakeResponse()):
+        with pytest.raises(RuntimeError, match="reasoning_content"):
+            client.complete_response(ModelRequest("hello", 20))

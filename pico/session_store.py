@@ -21,5 +21,10 @@ class SessionStore:
         return json.loads(self.path(session_id).read_text(encoding="utf-8"))
 
     def latest(self):
-        files = sorted(self.root.glob("*.json"), key=lambda path: path.stat().st_mtime)
+        # Some filesystems expose coarse mtimes. Use nanoseconds and a stable
+        # filename tie-breaker so two immediate saves still select the later ID.
+        files = sorted(
+            self.root.glob("*.json"),
+            key=lambda path: (path.stat().st_mtime_ns, path.name),
+        )
         return files[-1].stem if files else None

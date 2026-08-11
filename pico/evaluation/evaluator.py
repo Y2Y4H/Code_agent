@@ -9,6 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from ..features import memory as memorylib
+from ..checkpoint import CHECKPOINT_SCHEMA_VERSION
 from ..providers.clients import FakeModelClient
 from ..runtime import Pico, SessionStore
 from ..run_store import RunStore
@@ -284,7 +285,7 @@ def _checkpoint_payload(
     return {
         "checkpoint_id": checkpoint_id,
         "parent_checkpoint_id": "",
-        "schema_version": "phase1-v1" if schema_version == BENCHMARK_SCHEMA_VERSION else str(schema_version),
+        "schema_version": CHECKPOINT_SCHEMA_VERSION if schema_version == BENCHMARK_SCHEMA_VERSION else str(schema_version),
         "created_at": "2026-04-15T08:00:00+00:00",
         "current_goal": current_goal,
         "completed": [],

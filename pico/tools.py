@@ -36,6 +36,9 @@ class ToolDefinition:
     runner: Callable[..., str]
     example: str = ""
     display_schema: Mapping[str, str] | None = None
+    origin: str = "local"
+    source: str = "builtin"
+    effect: str = "read"
 
     def bind(self, context) -> "ToolDefinition":
         return replace(self, runner=partial(self.runner, context))
@@ -112,6 +115,15 @@ def validate_json_arguments(schema: JsonSchema, args: Mapping[str, Any] | None) 
             raise ValueError(f"unexpected argument(s): {', '.join(unknown)}")
 
     normalized: dict[str, Any] = {}
+    # Generic compatible schemas (notably MCP) may intentionally allow fields
+    # that are not enumerated in ``properties``.  Preserve those arguments so
+    # Pico never silently changes a provider/server request while still
+    # enforcing strict local schemas that set additionalProperties=false.
+    if schema.get("additionalProperties") is not False:
+        for name, value in raw.items():
+            if name not in properties:
+                normalized[name] = value
+
     for name, prop in properties.items():
         if name in raw:
             value = raw[name]
@@ -123,6 +135,8 @@ def validate_json_arguments(schema: JsonSchema, args: Mapping[str, Any] | None) 
         expected = prop.get("type")
         if expected and not _type_matches(value, expected):
             raise ValueError(f"{name} must be {expected}")
+        if "enum" in prop and value not in prop.get("enum", []):
+            raise ValueError(f"{name} must be one of: {', '.join(map(str, prop['enum']))}")
         if isinstance(value, str):
             min_length = prop.get("minLength")
             if min_length is not None and len(value) < int(min_length):
@@ -167,6 +181,9 @@ def _define(
         runner=runner,
         example=example,
         display_schema=display_schema,
+        origin="local",
+        source="builtin",
+        effect="write" if risky else "read",
     )
     TOOL_DEFINITIONS[name] = definition
     return definition

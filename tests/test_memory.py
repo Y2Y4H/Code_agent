@@ -40,10 +40,11 @@ def test_episodic_notes_append_and_retrieve_deterministically():
     ]
 
     lines = [line for line in memory.retrieval_view("recall memory", limit=4).splitlines() if line.startswith("- ")]
-    assert lines == [
-        "- Exact tag note",
-        "- Keyword overlap note about memory",
-    ]
+    assert len(lines) == 2
+    assert "Exact tag note" in lines[0]
+    assert "Keyword overlap note about memory" in lines[1]
+    assert "scope=session" in lines[0]
+    assert "source=runtime" in lines[0]
 
 
 def test_file_summaries_use_canonical_paths_and_freshness(tmp_path):
