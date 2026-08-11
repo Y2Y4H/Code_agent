@@ -88,6 +88,27 @@ class AgentLoop:
                         "trigger": "workspace_mismatch",
                     },
                 )
+            compaction = dict(prompt_metadata.get("context_compaction", {}) or {})
+            if compaction.get("compacted"):
+                agent.emit_trace(
+                    task_state,
+                    "context_compacted",
+                    compaction,
+                )
+                checkpoint = agent.create_checkpoint(
+                    task_state,
+                    user_message,
+                    trigger="context_compaction",
+                )
+                agent.run_store.write_task_state(task_state)
+                agent.emit_trace(
+                    task_state,
+                    "checkpoint_created",
+                    {
+                        "checkpoint_id": checkpoint["checkpoint_id"],
+                        "trigger": "context_compaction",
+                    },
+                )
             if prompt_metadata.get("budget_reductions"):
                 checkpoint = agent.create_checkpoint(task_state, user_message, trigger="context_reduction")
                 agent.run_store.write_task_state(task_state)

@@ -13,11 +13,13 @@ from datetime import datetime
 from pathlib import Path
 
 from . import checkpoint as checkpointlib
+from . import context_state as contextlib
 from .features import memory as memorylib
 from . import security as securitylib
 from .context_manager import ContextManager
 from .checkpoint import CHECKPOINT_NONE_STATUS
 from .prompt_prefix import build_prompt_prefix, tool_signature
+from .instructions import ProjectInstructionLoader
 from .run_store import RunStore
 from .security import REDACTED_VALUE
 from .session_store import SessionStore
@@ -33,6 +35,8 @@ DEFAULT_FEATURE_FLAGS = {
     "memory": True,
     "relevant_memory": True,
     "context_reduction": True,
+    "context_compaction": True,
+    "project_instructions": True,
     "prompt_cache": True,
 }
 DURABLE_MEMORY_INTENT_PATTERN = re.compile(r"(?i)\b(capture|remember|save|store|persist|note)\b")
@@ -71,6 +75,9 @@ class Pico:
         feature_flags=None,
         allowed_tools=None,
         strict_model_output=False,
+        context_window_tokens=contextlib.DEFAULT_CONTEXT_WINDOW_TOKENS,
+        context_reserve_tokens=contextlib.DEFAULT_RESERVE_TOKENS,
+        context_keep_recent_tokens=contextlib.DEFAULT_KEEP_RECENT_TOKENS,
     ):
         self.model_client = model_client
         self.workspace = workspace
@@ -89,6 +96,11 @@ class Pico:
             self.feature_flags.update({str(key): bool(value) for key, value in feature_flags.items()})
         self.allowed_tools = self._normalize_allowed_tools(allowed_tools)
         self.strict_model_output = bool(strict_model_output)
+        self.context_policy = contextlib.CompactionPolicy(
+            context_window_tokens=int(context_window_tokens),
+            reserve_tokens=int(context_reserve_tokens),
+            keep_recent_tokens=int(context_keep_recent_tokens),
+        )
         self.decision_parser = AgentDecisionParser(strict_text=self.strict_model_output)
         self.run_store = run_store or RunStore(Path(workspace.repo_root) / ".pico" / "runs")
         self.session = session or {
@@ -103,11 +115,19 @@ class Pico:
             self.session.setdefault("memory", memorylib.default_memory_state()),
             workspace_root=self.root,
         )
+        self.memory_write_policy = memorylib.MemoryWritePolicy(
+            sensitive_text_detector=lambda text: bool(
+                REDACTED_VALUE in str(text)
+                or SECRET_SHAPED_TEXT_PATTERN.search(str(text))
+            )
+        )
         self.session["memory"] = self.memory.to_dict()
         self.tools = self._apply_tool_allowlist(self.build_tools())
         self.tool_executor = ToolExecutor(self)
         self.prefix_state = self.build_prefix()
         self.prefix = self.prefix_state.text
+        self.instruction_loader = ProjectInstructionLoader(self.root)
+        self.context_compactor = contextlib.StructuredContextCompactor(self, self.context_policy)
         self.context_manager = ContextManager(self)
         self.resume_state = self.evaluate_resume_state()
         self.session_path = self.session_store.save(self.session)
@@ -138,6 +158,9 @@ class Pico:
     def _ensure_session_shape(self):
         self.session.setdefault("history", [])
         self.session.setdefault("memory", memorylib.default_memory_state())
+        self.session["context_state"] = contextlib.normalize_context_state(
+            self.session.get("context_state")
+        )
         checkpoints = self.session.setdefault("checkpoints", {})
         if not isinstance(checkpoints, dict):
             checkpoints = {}
@@ -170,6 +193,33 @@ class Pico:
 
     def render_checkpoint_text(self):
         return checkpointlib.render_checkpoint_text(self)
+
+    def active_context_summary(self):
+        return contextlib.render_active_context(self.session.get("context_state"))
+
+    def compact_context_if_needed(
+        self,
+        user_message,
+        *,
+        force=False,
+        target_history_tokens=None,
+        non_history_tokens=0,
+        input_budget_tokens=None,
+    ):
+        if not self.feature_enabled("context_compaction") and not force:
+            state = contextlib.normalize_context_state(self.session.get("context_state"))
+            return {
+                "compacted": False,
+                "reason": "feature-disabled",
+                "first_kept_history_index": state["first_kept_history_index"],
+            }
+        return self.context_compactor.maybe_compact(
+            user_message,
+            force=force,
+            target_history_tokens=target_history_tokens,
+            non_history_tokens=non_history_tokens,
+            input_budget_tokens=input_budget_tokens,
+        )
 
     @staticmethod
     def remember(bucket, item, limit):
@@ -339,6 +389,7 @@ class Pico:
                 "prefix_changed": refresh["prefix_changed"],
                 "prompt_cache_supported": bool(getattr(self.model_client, "supports_prompt_cache", False)),
                 "resume_status": self.resume_state.get("status", CHECKPOINT_NONE_STATUS),
+                "context_fingerprint": contextlib.context_fingerprint(self.session.get("context_state")),
                 "stale_summary_invalidations": int(self.resume_state.get("stale_summary_invalidations", 0)),
                 "stale_paths": list(self.resume_state.get("stale_paths", [])),
                 "runtime_identity_mismatch_fields": list(self.resume_state.get("runtime_identity_mismatch_fields", [])),
@@ -425,9 +476,20 @@ class Pico:
         if name == "read_file":
             summary = memorylib.summarize_read_result(result)
             self.memory.set_file_summary(canonical_path, summary)
-            self.memory.append_note(summary, tags=(canonical_path,), source=canonical_path)
+            candidate = memorylib.MemoryCandidate(
+                text=summary,
+                kind="artifact",
+                scope="session",
+                tags=(canonical_path,),
+                source_type="file",
+                source=canonical_path,
+                source_hash=memorylib.file_freshness(canonical_path, self.root) or "",
+                confidence=0.9,
+            )
+            self.memory.commit_candidate(candidate, self.memory_write_policy)
         elif name in {"write_file", "patch_file"}:
             self.memory.invalidate_file_summary(canonical_path)
+        self.session["memory"] = self.memory.to_dict()
 
     def note_tool(self, name, args, result):
         self.update_memory_after_tool(name, args, result)
@@ -445,7 +507,16 @@ class Pico:
         else:
             text = f"{name} rejected; choose a different action before retry"
         tags = ["process", status, *affected_paths]
-        self.memory.append_note(text, tags=tuple(tags), source=name, kind="process")
+        candidate = memorylib.MemoryCandidate(
+            text=text,
+            tags=tuple(tags),
+            source=name,
+            source_type="tool",
+            kind="process",
+            scope="run",
+            confidence=0.8,
+        )
+        self.memory.commit_candidate(candidate, self.memory_write_policy)
         self.session["memory"] = self.memory.to_dict()
 
     def reject_durable_reason(self, note_text):
@@ -787,6 +858,7 @@ class Pico:
         self.session["memory"].clear()
         self.session["memory"].update(memorylib.default_memory_state())
         self.memory = memorylib.LayeredMemory(self.session["memory"], workspace_root=self.root)
+        self.session["context_state"] = contextlib.default_context_state()
         self.session_store.save(self.session)
 
     def path(self, raw_path):

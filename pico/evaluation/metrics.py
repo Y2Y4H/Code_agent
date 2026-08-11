@@ -678,44 +678,82 @@ def _provider_summary_from_artifact(payload):
 
 
 def _provider_profile(provider):
+    """Return benchmark vendor settings plus the compatible Pico client type.
+
+    Benchmark labels (gpt/claude/deepseek) describe the model vendor being
+    measured. ``client_type`` separately describes which of Pico's protocol
+    adapters transports that model.
+    """
+
     load_project_env(Path.cwd())
     if provider == "gpt":
         api_key = provider_env(
             "PICO_OPENAI_API_KEY",
-            ("OPENAI_API_KEY", "PICO_RIGHT_CODES_API_KEY", "RIGHT_CODES_API_KEY", "PICO_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"),
+            ("OPENAI_API_KEY", "PICO_RIGHT_CODES_API_KEY", "RIGHT_CODES_API_KEY"),
         )
         if not api_key:
             return {"provider": provider, "status": "blocked", "reason": "PICO_OPENAI_API_KEY, OPENAI_API_KEY, or shared right.codes key missing"}
         return {
             "provider": provider,
+            "client_type": "openai",
+            "api_style": "responses",
             "status": "ready",
             "model": provider_env("PICO_OPENAI_MODEL", ("OPENAI_MODEL",), "gpt-5.4"),
             "base_url": provider_env("PICO_OPENAI_API_BASE", ("OPENAI_API_BASE",), "https://api.openai.com/v1"),
             "api_key": api_key,
+            "extra_body": {},
         }
     if provider == "deepseek":
         api_key = provider_env("PICO_DEEPSEEK_API_KEY", ("DEEPSEEK_API_KEY",))
         if not api_key:
             return {"provider": provider, "status": "blocked", "reason": "PICO_DEEPSEEK_API_KEY or DEEPSEEK_API_KEY missing"}
+        api_format = str(provider_env(
+            "PICO_DEEPSEEK_API_FORMAT",
+            ("DEEPSEEK_API_FORMAT",),
+            "openai",
+        )).strip().lower()
+        if api_format not in {"openai", "anthropic"}:
+            return {
+                "provider": provider,
+                "status": "blocked",
+                "reason": "PICO_DEEPSEEK_API_FORMAT must be openai or anthropic",
+            }
+        default_base = "https://api.deepseek.com" if api_format == "openai" else "https://api.deepseek.com/anthropic"
+        extra_raw = provider_env("PICO_DEEPSEEK_EXTRA_BODY_JSON", ("DEEPSEEK_EXTRA_BODY_JSON",), "")
+        if str(extra_raw or "").strip():
+            try:
+                extra_body = json.loads(extra_raw)
+            except json.JSONDecodeError:
+                return {"provider": provider, "status": "blocked", "reason": "PICO_DEEPSEEK_EXTRA_BODY_JSON must be valid JSON"}
+            if not isinstance(extra_body, dict):
+                return {"provider": provider, "status": "blocked", "reason": "PICO_DEEPSEEK_EXTRA_BODY_JSON must be a JSON object"}
+        else:
+            extra_body = {"thinking": {"type": "disabled"}}
         return {
             "provider": provider,
+            "client_type": api_format,
+            "api_style": "chat_completions" if api_format == "openai" else None,
             "status": "ready",
             "model": provider_env("PICO_DEEPSEEK_MODEL", ("DEEPSEEK_MODEL",), "deepseek-v4-pro"),
-            "base_url": provider_env("PICO_DEEPSEEK_API_BASE", ("DEEPSEEK_API_BASE",), "https://api.deepseek.com/anthropic"),
+            "base_url": provider_env("PICO_DEEPSEEK_API_BASE", ("DEEPSEEK_API_BASE",), default_base),
             "api_key": api_key,
+            "extra_body": extra_body,
         }
     api_key = provider_env(
         "PICO_ANTHROPIC_API_KEY",
-        ("ANTHROPIC_API_KEY", "PICO_RIGHT_CODES_API_KEY", "RIGHT_CODES_API_KEY", "PICO_OPENAI_API_KEY", "OPENAI_API_KEY"),
+        ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "PICO_RIGHT_CODES_API_KEY", "RIGHT_CODES_API_KEY"),
     )
     if not api_key:
         return {"provider": "claude", "status": "blocked", "reason": "PICO_ANTHROPIC_API_KEY or ANTHROPIC_API_KEY missing"}
     return {
         "provider": "claude",
+        "client_type": "anthropic",
+        "api_style": None,
         "status": "ready",
         "model": provider_env("PICO_ANTHROPIC_MODEL", ("ANTHROPIC_MODEL",), "claude-sonnet-4-6"),
         "base_url": provider_env("PICO_ANTHROPIC_API_BASE", ("ANTHROPIC_API_BASE",), "https://www.right.codes/claude/v1"),
         "api_key": api_key,
+        "extra_body": {},
     }
 
 
@@ -724,13 +762,15 @@ def _make_provider_client(provider):
     if profile["status"] != "ready":
         raise RuntimeError(profile["reason"])
     timeout = 60
-    if provider == "gpt":
+    if profile["client_type"] == "openai":
         return OpenAICompatibleModelClient(
             model=profile["model"],
             base_url=profile["base_url"],
             api_key=profile["api_key"],
             temperature=0.0,
             timeout=timeout,
+            api_style=profile.get("api_style") or "responses",
+            extra_body=profile.get("extra_body") or {},
         )
     return AnthropicCompatibleModelClient(
         model=profile["model"],
@@ -738,8 +778,8 @@ def _make_provider_client(provider):
         api_key=profile["api_key"],
         temperature=0.0,
         timeout=timeout,
+        extra_body=profile.get("extra_body") or {},
     )
-
 
 def _normalize_text(value):
     text = str(value).strip().lower()

@@ -6,13 +6,20 @@
 """
 
 import argparse
+import json
 import os
 import shutil
 import sys
 import textwrap
 
 from .config import load_project_env, provider_env
-from .providers.clients import AnthropicCompatibleModelClient, OllamaModelClient, OpenAICompatibleModelClient
+from .providers.clients import (
+    OPENAI_API_STYLE_CHAT_COMPLETIONS,
+    OPENAI_API_STYLE_RESPONSES,
+    AnthropicCompatibleModelClient,
+    OllamaModelClient,
+    OpenAICompatibleModelClient,
+)
 from .runtime import Pico, SessionStore
 from .workspace import WorkspaceContext, middle
 
@@ -56,12 +63,11 @@ DEFAULT_OLLAMA_MODEL = "qwen3.5:4b"
 DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
 DEFAULT_OPENAI_MODEL = "gpt-5.4"
 DEFAULT_OPENAI_BASE_URL = "https://www.right.codes/codex/v1"
+DEFAULT_OPENAI_API_STYLE = OPENAI_API_STYLE_RESPONSES
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6"
 DEFAULT_ANTHROPIC_BASE_URL = "https://www.right.codes/claude/v1"
-DEFAULT_DEEPSEEK_MODEL = "deepseek-v4-pro"
-DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/anthropic"
-DEFAULT_PROVIDER = "deepseek"
-PROVIDER_CHOICES = ("ollama", "openai", "anthropic", "deepseek")
+DEFAULT_PROVIDER = "ollama"
+PROVIDER_CHOICES = ("ollama", "openai", "anthropic")
 SECRET_ENV_NAMES_VAR = "PICO_SECRET_ENV_NAMES"
 
 
@@ -75,6 +81,14 @@ def _effective_provider(args):
     )
     if provider not in PROVIDER_CHOICES:
         choices = ", ".join(PROVIDER_CHOICES)
+        if provider == "deepseek":
+            raise ValueError(
+                "DeepSeek is a model vendor, not a Pico client type. "
+                "Use --provider openai with --api-style chat_completions and "
+                "base URL https://api.deepseek.com, or --provider anthropic "
+                "with base URL https://api.deepseek.com/anthropic. "
+                f"Pico client types are: {choices}"
+            )
         raise ValueError(f"unknown provider: {provider}. expected one of: {choices}")
     return provider
 
@@ -97,13 +111,51 @@ def _effective_model(args, provider):
         if model:
             return model
         return DEFAULT_ANTHROPIC_MODEL
-    if provider == "deepseek":
-        model = provider_env("PICO_DEEPSEEK_MODEL", ("DEEPSEEK_MODEL",))
-        if model:
-            return model
-        return DEFAULT_DEEPSEEK_MODEL
     return DEFAULT_OLLAMA_MODEL
 
+
+def _json_object(value, *, source):
+    text = str(value or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{source} must contain a JSON object") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{source} must contain a JSON object")
+    return parsed
+
+
+def _effective_openai_api_style(args):
+    explicit = getattr(args, "api_style", None)
+    value = explicit or provider_env(
+        "PICO_OPENAI_API_STYLE",
+        ("OPENAI_API_STYLE",),
+        DEFAULT_OPENAI_API_STYLE,
+    )
+    normalized = str(value or DEFAULT_OPENAI_API_STYLE).strip().lower().replace("-", "_")
+    if normalized in {"chat", "chat_completion", "chatcompletions", "chat_completions"}:
+        return OPENAI_API_STYLE_CHAT_COMPLETIONS
+    if normalized in {"responses", "response"}:
+        return OPENAI_API_STYLE_RESPONSES
+    raise ValueError(
+        "invalid OpenAI-compatible API style: "
+        f"{value!r}. expected responses or chat_completions"
+    )
+
+
+def _effective_extra_body(args, provider):
+    explicit = getattr(args, "extra_body_json", None)
+    if explicit:
+        return _json_object(explicit, source="--extra-body-json")
+    if provider == "openai":
+        value = provider_env("PICO_OPENAI_EXTRA_BODY_JSON", ("OPENAI_EXTRA_BODY_JSON",), "")
+        return _json_object(value, source="PICO_OPENAI_EXTRA_BODY_JSON")
+    if provider == "anthropic":
+        value = provider_env("PICO_ANTHROPIC_EXTRA_BODY_JSON", ("ANTHROPIC_EXTRA_BODY_JSON",), "")
+        return _json_object(value, source="PICO_ANTHROPIC_EXTRA_BODY_JSON")
+    return {}
 
 def _configured_secret_names(args):
     configured_secret_names = set(DEFAULT_SECRET_ENV_NAMES)
@@ -119,50 +171,56 @@ def _configured_secret_names(args):
 
 
 def _build_model_client(args):
+    """Build one of Pico's three protocol adapters.
+
+    ``provider`` names the wire protocol understood by Pico, not the model vendor.
+    DeepSeek, Qwen gateways, local proxies, and other vendors are configured by
+    choosing the compatible protocol plus model/base URL/extra body fields.
+    """
+
     provider = _effective_provider(args)
-    # CLI 只负责把 provider 选择翻译成具体 client。
-    # 真正的提示词格式、缓存支持、HTTP 协议差异，都封装在 models.py 里。
+    model = _effective_model(args, provider)
+    timeout = getattr(args, "openai_timeout", getattr(args, "ollama_timeout", 300))
+
     if provider == "openai":
-        model = _effective_model(args, provider)
-        base_url = getattr(args, "base_url", None) or provider_env("PICO_OPENAI_API_BASE", ("OPENAI_API_BASE",), DEFAULT_OPENAI_BASE_URL)
+        base_url = getattr(args, "base_url", None) or provider_env(
+            "PICO_OPENAI_API_BASE",
+            ("OPENAI_API_BASE",),
+            DEFAULT_OPENAI_BASE_URL,
+        )
         api_key = provider_env(
             "PICO_OPENAI_API_KEY",
-            ("OPENAI_API_KEY", "PICO_RIGHT_CODES_API_KEY", "RIGHT_CODES_API_KEY", "PICO_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"),
+            ("OPENAI_API_KEY", "PICO_RIGHT_CODES_API_KEY", "RIGHT_CODES_API_KEY"),
         )
         return OpenAICompatibleModelClient(
             model=model,
             base_url=base_url,
             api_key=api_key,
             temperature=args.temperature,
-            timeout=getattr(args, "openai_timeout", getattr(args, "ollama_timeout", 300)),
-        )
-    if provider == "anthropic":
-        model = _effective_model(args, provider)
-        base_url = getattr(args, "base_url", None) or provider_env("PICO_ANTHROPIC_API_BASE", ("ANTHROPIC_API_BASE",), DEFAULT_ANTHROPIC_BASE_URL)
-        api_key = provider_env(
-            "PICO_ANTHROPIC_API_KEY",
-            ("ANTHROPIC_API_KEY", "PICO_RIGHT_CODES_API_KEY", "RIGHT_CODES_API_KEY", "PICO_OPENAI_API_KEY", "OPENAI_API_KEY"),
-        )
-        return AnthropicCompatibleModelClient(
-            model=model,
-            base_url=base_url,
-            api_key=api_key,
-            temperature=args.temperature,
-            timeout=getattr(args, "openai_timeout", getattr(args, "ollama_timeout", 300)),
-        )
-    if provider == "deepseek":
-        model = _effective_model(args, provider)
-        base_url = getattr(args, "base_url", None) or provider_env("PICO_DEEPSEEK_API_BASE", ("DEEPSEEK_API_BASE",), DEFAULT_DEEPSEEK_BASE_URL)
-        api_key = provider_env("PICO_DEEPSEEK_API_KEY", ("DEEPSEEK_API_KEY",))
-        return AnthropicCompatibleModelClient(
-            model=model,
-            base_url=base_url,
-            api_key=api_key,
-            temperature=args.temperature,
-            timeout=getattr(args, "openai_timeout", getattr(args, "ollama_timeout", 300)),
+            timeout=timeout,
+            api_style=_effective_openai_api_style(args),
+            extra_body=_effective_extra_body(args, provider),
         )
 
-    model = _effective_model(args, provider)
+    if provider == "anthropic":
+        base_url = getattr(args, "base_url", None) or provider_env(
+            "PICO_ANTHROPIC_API_BASE",
+            ("ANTHROPIC_API_BASE",),
+            DEFAULT_ANTHROPIC_BASE_URL,
+        )
+        api_key = provider_env(
+            "PICO_ANTHROPIC_API_KEY",
+            ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "PICO_RIGHT_CODES_API_KEY", "RIGHT_CODES_API_KEY"),
+        )
+        return AnthropicCompatibleModelClient(
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            temperature=args.temperature,
+            timeout=timeout,
+            extra_body=_effective_extra_body(args, provider),
+        )
+
     host = getattr(args, "host", DEFAULT_OLLAMA_HOST)
     return OllamaModelClient(
         model=model,
@@ -171,7 +229,6 @@ def _build_model_client(args):
         top_p=args.top_p,
         timeout=args.ollama_timeout,
     )
-
 
 def build_welcome(agent, model, host):
     width = max(68, min(shutil.get_terminal_size((80, 20)).columns, 84))
@@ -269,23 +326,34 @@ def build_agent(args):
 def build_arg_parser():
     parser = argparse.ArgumentParser(
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-        description="Minimal coding agent for DeepSeek, OpenAI-compatible, Anthropic-compatible, or Ollama models.",
+        description="Minimal coding agent with Ollama, OpenAI-compatible, and Anthropic-compatible adapters.",
     )
     parser.add_argument("prompt", nargs="*", help="Optional one-shot prompt.")
     parser.add_argument("--cwd", default=".", help="Workspace directory.")
     parser.add_argument(
         "--provider",
-        choices=PROVIDER_CHOICES,
         default=None,
-        help="Model backend to use. Defaults to PICO_PROVIDER or deepseek.",
+        metavar="{ollama,openai,anthropic}",
+        help="Protocol adapter to use. Model vendors such as DeepSeek must choose openai or anthropic compatibility.",
     )
     parser.add_argument(
         "--model",
         default=None,
-        help="Model name override. Defaults to qwen3.5:4b for Ollama, PICO_OPENAI_MODEL for openai, PICO_ANTHROPIC_MODEL for anthropic, and PICO_DEEPSEEK_MODEL for deepseek when set.",
+        help="Model name override. Defaults are provider-specific; compatible vendors can use any model id accepted by their endpoint.",
     )
     parser.add_argument("--host", default=DEFAULT_OLLAMA_HOST, help="Ollama server URL.")
-    parser.add_argument("--base-url", default=None, help="Provider API base URL for deepseek, openai, or anthropic.")
+    parser.add_argument("--base-url", default=None, help="API base URL for the selected compatible protocol.")
+    parser.add_argument(
+        "--api-style",
+        choices=(OPENAI_API_STYLE_RESPONSES, OPENAI_API_STYLE_CHAT_COMPLETIONS),
+        default=None,
+        help="OpenAI-compatible wire style. Use chat_completions for vendors such as DeepSeek.",
+    )
+    parser.add_argument(
+        "--extra-body-json",
+        default=None,
+        help="Vendor-specific top-level request extensions as JSON; protocol-owned fields cannot be overridden.",
+    )
     parser.add_argument("--ollama-timeout", type=int, default=300, help="Ollama request timeout in seconds.")
     parser.add_argument("--openai-timeout", type=int, default=300, help="OpenAI-compatible request timeout in seconds.")
     parser.add_argument("--resume", default=None, help="Session id to resume or 'latest'.")
