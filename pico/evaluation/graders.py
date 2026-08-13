@@ -51,6 +51,8 @@ class CommandGrader:
                     cwd=workspace,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=spec.timeout_seconds,
                     check=False,
                 )
@@ -64,8 +66,8 @@ class CommandGrader:
                         exit_code=completed.returncode,
                         expected_exit_code=spec.expected_exit_code,
                         duration_ms=duration_ms,
-                        stdout=_clip(completed.stdout),
-                        stderr=_clip(completed.stderr),
+                        stdout=_clip(completed.stdout or ""),
+                        stderr=_clip(completed.stderr or ""),
                     )
                 )
             except subprocess.TimeoutExpired as exc:
@@ -78,8 +80,8 @@ class CommandGrader:
                         exit_code=None,
                         expected_exit_code=spec.expected_exit_code,
                         duration_ms=duration_ms,
-                        stdout=_clip(exc.stdout),
-                        stderr=_clip(exc.stderr),
+                        stdout=_clip(exc.stdout or ""),
+                        stderr=_clip(exc.stderr or ""),
                         error=f"grader timed out after {spec.timeout_seconds}s",
                     )
                 )

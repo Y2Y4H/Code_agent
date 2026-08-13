@@ -301,7 +301,10 @@ class Pico:
 
         # 工作区事实相对稳定，所以这里按整体刷新；动态能力目录发生变化时也
         # 需要重建 prefix，因为 provider-native tool schema / text tool contract 变了。
-        refreshed_workspace = WorkspaceContext.build(self.root)
+        refreshed_workspace = WorkspaceContext.build(
+            self.root,
+            repo_root_override=self.root,
+        )
         refreshed_workspace_fingerprint = refreshed_workspace.fingerprint()
         workspace_changed = force or refreshed_workspace_fingerprint != previous_workspace_fingerprint
         if workspace_changed:

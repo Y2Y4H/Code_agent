@@ -124,3 +124,73 @@ def test_eval_runner_closes_task_trace_grade_result_loop(tmp_path):
         "eval.grader_finished",
         "eval.trial_finished",
     ]
+
+def test_eval_runner_stays_inside_nested_trial_workspace(tmp_path):
+    import subprocess
+
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=outer, check=True)
+    subprocess.run(["git", "config", "user.name", "Outer Repo"], cwd=outer, check=True)
+    subprocess.run(["git", "config", "user.email", "outer@example.invalid"], cwd=outer, check=True)
+    (outer / "outer-marker.txt").write_text("must stay untouched\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=outer, check=True)
+    subprocess.run(["git", "commit", "-qm", "outer baseline"], cwd=outer, check=True)
+
+    fixture = outer / "fixture"
+    fixture.mkdir()
+    (fixture / "sample.txt").write_text("buggy\n", encoding="utf-8")
+
+    task = EvalTask(
+        task_id="nested-isolation",
+        suite="coding-core",
+        prompt="Fix sample.txt.",
+        fixture_repo=str(fixture),
+        grader_commands=(
+            CommandSpec(
+                name="artifact-check",
+                argv=(
+                    "{python}",
+                    "-c",
+                    (
+                        "from pathlib import Path; "
+                        "raise SystemExit(0 if Path('sample.txt').read_text().strip() == 'fixed' else 1)"
+                    ),
+                ),
+            ),
+        ),
+        allowed_tools=("list_files", "patch_file"),
+        max_steps=4,
+        max_new_tokens=64,
+    )
+
+    def model_factory(task, trial_index, variant):
+        del task, trial_index, variant
+        return FakeModelClient(
+            [
+                '<tool>{"name":"list_files","args":{"path":"."}}</tool>',
+                '<tool>{"name":"patch_file","args":{"path":"sample.txt","old_text":"buggy","new_text":"fixed"}}</tool>',
+                "<final>Fixed.</final>",
+            ]
+        )
+
+    result = EvalRunner(
+        model_client_factory=model_factory,
+        output_root=outer / "artifacts" / "evals",
+        approval_policy="auto",
+    ).run(task, variant="baseline")
+
+    trial_dir = Path(result.eval_trace_path).parent
+    assert result.passed is True
+    assert (fixture / "sample.txt").read_text(encoding="utf-8") == "buggy\n"
+    assert (outer / "outer-marker.txt").read_text(encoding="utf-8") == "must stay untouched\n"
+    assert (trial_dir / "workspace" / "sample.txt").read_text(encoding="utf-8") == "fixed\n"
+
+    native_events = [
+        json.loads(line)
+        for line in Path(result.native_trace_path).read_text(encoding="utf-8").splitlines()
+    ]
+    first_tool = next(event for event in native_events if event.get("event") == "tool_executed")
+    assert first_tool["name"] == "list_files"
+    assert "sample.txt" in first_tool["result"]
+    assert "outer-marker.txt" not in first_tool["result"]

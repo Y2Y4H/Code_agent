@@ -43,9 +43,93 @@ def _copy_fixture(source, destination):
     shutil.copytree(
         source,
         destination,
-        ignore=shutil.ignore_patterns(".pico", "__pycache__", ".pytest_cache", ".ruff_cache"),
+        # Eval trials get a fresh local Git repo and fresh Pico state.  Never
+        # inherit remotes/history/caches from the dataset fixture.
+        ignore=shutil.ignore_patterns(
+            ".git",
+            ".pico",
+            "__pycache__",
+            ".pytest_cache",
+            ".ruff_cache",
+        ),
     )
     return destination
+
+
+def _tree_fingerprint(root):
+    """Hash fixture content while ignoring runtime/cache directories."""
+
+    root = Path(root).resolve()
+    ignored = {".git", ".pico", "__pycache__", ".pytest_cache", ".ruff_cache"}
+    digest = __import__("hashlib").sha256()
+    for path in sorted(root.rglob("*"), key=lambda item: item.as_posix()):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root)
+        if any(part in ignored for part in relative.parts):
+            continue
+        digest.update(relative.as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _git(workspace, args):
+    result = subprocess.run(
+        ["git", *args],
+        cwd=workspace,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+    if result.returncode != 0:
+        stderr = (result.stderr or "").strip()
+        stdout = (result.stdout or "").strip()
+        detail = stderr or stdout or "unknown git error"
+        raise RuntimeError(f"eval git {' '.join(args)} failed: {detail}")
+    return (result.stdout or "").strip()
+
+
+def _initialize_eval_git_repo(workspace):
+    """Create a nested, no-remote Git baseline for one isolated trial."""
+
+    workspace = Path(workspace).resolve()
+    _git(workspace, ["init", "-q"])
+    _git(workspace, ["config", "user.name", "Pico Eval"])
+    _git(workspace, ["config", "user.email", "pico-eval@local.invalid"])
+    _git(workspace, ["config", "commit.gpgsign", "false"])
+    _git(workspace, ["config", "core.autocrlf", "false"])
+    _git(workspace, ["add", "-f", "-A"])
+    _git(workspace, ["commit", "--allow-empty", "--no-gpg-sign", "-qm", "eval baseline"])
+    return workspace
+
+
+def _build_isolated_workspace(workspace_dir):
+    """Pin WorkspaceContext to the trial root and fail closed on escape."""
+
+    expected = Path(workspace_dir).resolve()
+    workspace = WorkspaceContext.build(
+        expected,
+        repo_root_override=expected,
+    )
+    actual = Path(workspace.repo_root).resolve()
+    if actual != expected:
+        raise RuntimeError(
+            "evaluation workspace isolation failed: "
+            f"expected repo_root={expected}, got {actual}"
+        )
+
+    discovered = Path(_git(expected, ["rev-parse", "--show-toplevel"])).resolve()
+    if discovered != expected:
+        raise RuntimeError(
+            "evaluation Git isolation failed: "
+            f"expected git root={expected}, got {discovered}"
+        )
+    return workspace
 
 
 def _load_json(path, default=None):
@@ -135,8 +219,10 @@ class EvalRunner:
             shutil.rmtree(trial_dir)
         trial_dir.mkdir(parents=True)
 
+        fixture_fingerprint_before = _tree_fingerprint(fixture_repo)
         workspace_dir = trial_dir / "workspace"
         _copy_fixture(fixture_repo, workspace_dir)
+        _initialize_eval_git_repo(workspace_dir)
 
         # Keep evaluator artifacts outside the evaluated repo so the harness does
         # not become a source of workspace mutations.
@@ -164,6 +250,7 @@ class EvalRunner:
                 "fixture_repo": str(fixture_repo),
                 "workspace": str(workspace_dir),
                 "grader_count": len(task.grader_commands),
+                "fixture_fingerprint": fixture_fingerprint_before,
             },
         )
 
@@ -176,7 +263,7 @@ class EvalRunner:
         stop_reason = ""
 
         try:
-            workspace = WorkspaceContext.build(workspace_dir)
+            workspace = _build_isolated_workspace(workspace_dir)
             effective_allowed_tools = task.allowed_tools or self.allowed_tools or None
             agent = Pico(
                 model_client=model_client,
@@ -191,6 +278,11 @@ class EvalRunner:
                 allowed_tools=effective_allowed_tools,
                 strict_model_output=self.strict_model_output,
             )
+            if Path(agent.root).resolve() != workspace_dir.resolve():
+                raise RuntimeError(
+                    "Pico root escaped evaluation workspace: "
+                    f"expected {workspace_dir.resolve()}, got {Path(agent.root).resolve()}"
+                )
             trace.write(
                 "eval.agent_started",
                 {
@@ -200,6 +292,12 @@ class EvalRunner:
                 },
             )
             final_answer = agent.ask(task.prompt)
+            if Path(agent.workspace.repo_root).resolve() != workspace_dir.resolve():
+                raise RuntimeError(
+                    "Pico workspace metadata escaped evaluation workspace after refresh: "
+                    f"expected {workspace_dir.resolve()}, "
+                    f"got {Path(agent.workspace.repo_root).resolve()}"
+                )
             task_state = agent.current_task_state
             if task_state is not None:
                 native_run_id = task_state.run_id
@@ -239,6 +337,23 @@ class EvalRunner:
                 ],
             },
         )
+
+        fixture_fingerprint_after = _tree_fingerprint(fixture_repo)
+        if fixture_fingerprint_after != fixture_fingerprint_before:
+            mutation_error = (
+                "evaluation fixture mutated during trial: "
+                f"before={fixture_fingerprint_before}, after={fixture_fingerprint_after}"
+            )
+            runner_error = (
+                f"{runner_error}; {mutation_error}" if runner_error else mutation_error
+            )
+            trace.write(
+                "eval.fixture_mutated",
+                {
+                    "before": fixture_fingerprint_before,
+                    "after": fixture_fingerprint_after,
+                },
+            )
 
         native_metrics = _native_trace_metrics(native_trace_path) if native_trace_path else {
             "input_tokens": 0,
