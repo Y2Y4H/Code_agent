@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 from pico import FakeModelClient, Pico, SessionStore, WorkspaceContext
+from pico.model_types import ModelResponse, ModelToolCall
 from pico.task_state import TaskState
 from pico.tool_context import ToolContext
 from pico.tools import build_tool_registry
@@ -86,7 +87,7 @@ def test_verification_guard_off_accepts_final_after_unverified_mutation(tmp_path
             "<final>Done without verification.</final>",
         ],
         verification_guard=False,
-        max_steps=2,
+        max_steps=3,
     )
 
     answer = agent.ask("Fix README.")
@@ -94,6 +95,75 @@ def test_verification_guard_off_accepts_final_after_unverified_mutation(tmp_path
     assert answer == "Done without verification."
     assert agent.current_task_state.final_blocked_count == 0
     assert not agent.current_task_state.verification_is_current()
+
+
+def test_verification_guard_blocks_final_immediately_after_patch(tmp_path):
+    (tmp_path / "README.md").write_text("buggy\n", encoding="utf-8")
+    verify_fixed = _verify_command("fixed")
+    agent = _agent(
+        tmp_path,
+        [
+            _tool("patch_file", {"path": "README.md", "old_text": "buggy", "new_text": "fixed"}),
+            "<final>Done too early.</final>",
+            _tool("run_shell", {"command": verify_fixed, "timeout": 20, "purpose": "verify"}),
+            "<final>Done after verification.</final>",
+        ],
+        verification_guard=True,
+        max_steps=4,
+    )
+
+    answer = agent.ask("Fix README.")
+
+    assert answer == "Done after verification."
+    assert agent.current_task_state.final_blocked_count == 1
+    assert agent.current_task_state.verification_is_current()
+
+
+def test_verification_guard_accepts_final_after_successful_verification(tmp_path):
+    (tmp_path / "README.md").write_text("buggy\n", encoding="utf-8")
+    verify_fixed = _verify_command("fixed")
+    agent = _agent(
+        tmp_path,
+        [
+            _tool("patch_file", {"path": "README.md", "old_text": "buggy", "new_text": "fixed"}),
+            _tool("run_shell", {"command": verify_fixed, "timeout": 20, "purpose": "verify"}),
+            "<final>Done.</final>",
+        ],
+        verification_guard=True,
+        max_steps=3,
+    )
+
+    answer = agent.ask("Fix README.")
+
+    assert answer == "Done."
+    assert agent.current_task_state.final_blocked_count == 0
+    assert agent.current_task_state.verification_is_current()
+
+
+def test_verification_guard_blocks_final_after_failed_verification(tmp_path):
+    (tmp_path / "README.md").write_text("buggy\n", encoding="utf-8")
+    verify_fixed = _verify_command("fixed")
+    verify_fixed_again = _verify_command("fixed again")
+    agent = _agent(
+        tmp_path,
+        [
+            _tool("patch_file", {"path": "README.md", "old_text": "buggy", "new_text": "fixed"}),
+            _tool("run_shell", {"command": verify_fixed_again, "timeout": 20, "purpose": "verify"}),
+            "<final>Done too early.</final>",
+            _tool("run_shell", {"command": verify_fixed, "timeout": 20, "purpose": "verify"}),
+            "<final>Done after verification.</final>",
+        ],
+        verification_guard=True,
+        max_steps=4,
+    )
+
+    answer = agent.ask("Fix README.")
+
+    state = agent.current_task_state
+    assert answer == "Done after verification."
+    assert state.final_blocked_count == 1
+    assert state.last_verification_exit_code == 0
+    assert state.verification_is_current()
 
 
 def test_verification_guard_blocks_stale_final_then_accepts_after_verify(tmp_path):
@@ -121,4 +191,82 @@ def test_verification_guard_blocks_stale_final_then_accepts_after_verify(tmp_pat
     assert state.final_blocked_count == 1
     assert state.last_final_blocked_reason.startswith("latest workspace mutation")
     assert state.last_verification_exit_code == 0
+    assert state.verification_is_current()
+
+
+def test_idempotent_replay_of_same_patch_does_not_invalidate_verification(tmp_path):
+    (tmp_path / "README.md").write_text("buggy\n", encoding="utf-8")
+    verify_fixed = _verify_command("fixed")
+
+    class NativeFake(FakeModelClient):
+        supports_native_tools = True
+
+    patch_response = ModelResponse(
+        response_id="response-patch",
+        tool_calls=(
+            ModelToolCall(
+                "call-patch",
+                "patch_file",
+                {"path": "README.md", "old_text": "buggy", "new_text": "fixed"},
+            ),
+        ),
+        finish_reason="tool_call",
+    )
+    agent = Pico(
+        model_client=NativeFake(
+            [
+                patch_response,
+                _tool("run_shell", {"command": verify_fixed, "timeout": 20, "purpose": "verify"}),
+                patch_response,
+                "<final>Done after replay.</final>",
+            ]
+        ),
+        workspace=WorkspaceContext.build(tmp_path),
+        session_store=SessionStore(tmp_path / ".pico" / "sessions"),
+        approval_policy="auto",
+        max_steps=4,
+        feature_flags={"verification_guard": True},
+    )
+
+    answer = agent.ask("Fix README.")
+
+    state = agent.current_task_state
+    assert answer == "Done after replay."
+    assert state.final_blocked_count == 0
+    assert state.verification_is_current()
+    tool_events = [item for item in agent.session["history"] if item["role"] == "tool"]
+    assert tool_events[-1]["content"].startswith("patched README.md")
+    replay_events = []
+    for line in (agent.current_run_dir / "trace.jsonl").read_text(encoding="utf-8").splitlines():
+        event = json.loads(line)
+        if event.get("event") == "tool_executed":
+            replay_events.append(event)
+    assert replay_events[-1]["idempotent_replay"] is True
+
+
+def test_verification_command_that_mutates_workspace_cannot_verify_itself(tmp_path):
+    (tmp_path / "README.md").write_text("buggy\n", encoding="utf-8")
+    mutating_verify = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; Path(\'README.md\').write_text(\'fixed\\n\', encoding=\'utf-8\')"'
+    )
+    clean_verify = _verify_command("fixed")
+    agent = _agent(
+        tmp_path,
+        [
+            _tool("run_shell", {"command": mutating_verify, "timeout": 20, "purpose": "verify"}),
+            "<final>Done too early.</final>",
+            _tool("run_shell", {"command": clean_verify, "timeout": 20, "purpose": "verify"}),
+            "<final>Done after clean verification.</final>",
+        ],
+        verification_guard=True,
+        max_steps=3,
+    )
+
+    answer = agent.ask("Fix README.")
+
+    state = agent.current_task_state
+    assert answer == "Done after clean verification."
+    assert state.final_blocked_count == 1
+    assert state.last_mutation_paths == ("README.md",)
     assert state.verification_is_current()
