@@ -1,0 +1,44 @@
+{
+  "schema_version": "eval-v1",
+  "task_id": "coding-core-005",
+  "suite": "coding-core",
+  "prompt": "Plugin lookup is intended to be case/spacing insensitive for both canonical names and aliases. Canonical names work, but aliases can fail for plugins whose display name needs normalization, and equivalent aliases are not always detected as duplicates. Restore consistent lookup and collision behavior without changing the resolver API.",
+  "fixture_repo": "repo",
+  "grader_commands": [
+    {
+      "name": "pytest",
+      "argv": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "max_steps": 12,
+  "context_window_tokens": 32000,
+  "max_new_tokens": 512,
+  "allowed_tools": [
+    "list_files",
+    "read_file",
+    "search",
+    "patch_file",
+    "run_shell"
+  ],
+  "metadata": {
+    "category": "cross-file-bug-fix",
+    "difficulty": "hard-ish",
+    "expected_changed_files": [
+      "picoplugins/catalog.py",
+      "picoplugins/resolver.py",
+      "picoplugins/names.py"
+    ],
+    "concepts": [
+      "normalization",
+      "alias-resolution",
+      "registry"
+    ]
+  }
+}

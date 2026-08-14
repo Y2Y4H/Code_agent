@@ -1,0 +1,41 @@
+{
+  "schema_version": "eval-v1",
+  "task_id": "coding-core-002",
+  "suite": "coding-core",
+  "prompt": "Byte-size formatting is wrong exactly at binary unit boundaries (for example, values that should roll over to the next unit remain in the previous one). Correct the formatter without changing its API or its behavior for ordinary non-boundary values.",
+  "fixture_repo": "repo",
+  "grader_commands": [
+    {
+      "name": "pytest",
+      "argv": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "max_steps": 8,
+  "context_window_tokens": 32000,
+  "max_new_tokens": 512,
+  "allowed_tools": [
+    "list_files",
+    "read_file",
+    "search",
+    "patch_file",
+    "run_shell"
+  ],
+  "metadata": {
+    "category": "single-file-bug-fix",
+    "difficulty": "easy",
+    "expected_changed_files": [
+      "metricsfmt/formatting.py"
+    ],
+    "concepts": [
+      "unit-conversion",
+      "boundary-condition"
+    ]
+  }
+}

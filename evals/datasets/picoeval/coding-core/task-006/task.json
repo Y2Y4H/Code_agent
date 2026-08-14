@@ -1,0 +1,44 @@
+{
+  "schema_version": "eval-v1",
+  "task_id": "coding-core-006",
+  "suite": "coding-core",
+  "prompt": "Orders above the free-shipping threshold should waive the base transport charge, but location-specific handling surcharges must still apply. Remote-zone orders currently lose that surcharge once the threshold is reached. Fix quoting behavior without changing the public function signature.",
+  "fixture_repo": "repo",
+  "grader_commands": [
+    {
+      "name": "pytest",
+      "argv": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "max_steps": 10,
+  "context_window_tokens": 32000,
+  "max_new_tokens": 512,
+  "allowed_tools": [
+    "list_files",
+    "read_file",
+    "search",
+    "patch_file",
+    "run_shell"
+  ],
+  "metadata": {
+    "category": "cross-file-bug-fix",
+    "difficulty": "medium",
+    "expected_changed_files": [
+      "shipcalc/quote.py",
+      "shipcalc/rates.py",
+      "shipcalc/zones.py"
+    ],
+    "concepts": [
+      "business-rules",
+      "cross-module-integration",
+      "pricing"
+    ]
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "schema_version": "eval-v1",
+  "task_id": "coding-core-011",
+  "suite": "coding-core",
+  "prompt": "The list API sometimes returns a continuation cursor even when the current page consumed the final item, causing clients to make an unnecessary empty-page request. Return a cursor only when more items actually remain, while preserving cursor decoding, limits, and response shape.",
+  "fixture_repo": "repo",
+  "grader_commands": [
+    {
+      "name": "pytest",
+      "argv": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "max_steps": 10,
+  "context_window_tokens": 32000,
+  "max_new_tokens": 512,
+  "allowed_tools": [
+    "list_files",
+    "read_file",
+    "search",
+    "patch_file",
+    "run_shell"
+  ],
+  "metadata": {
+    "category": "api-behavior-bug",
+    "difficulty": "medium",
+    "expected_changed_files": [
+      "microapi/pagination.py"
+    ],
+    "concepts": [
+      "pagination",
+      "cursor",
+      "api-contract"
+    ]
+  }
+}

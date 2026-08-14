@@ -1,0 +1,42 @@
+{
+  "schema_version": "eval-v1",
+  "task_id": "coding-core-007",
+  "suite": "coding-core",
+  "prompt": "The existing parser tests define the required behavior for log fields, including quoted values that contain spaces. Update the implementation to satisfy those behaviors while keeping the same parse_line API and continuing to ignore non-field tokens.",
+  "fixture_repo": "repo",
+  "grader_commands": [
+    {
+      "name": "pytest",
+      "argv": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "max_steps": 8,
+  "context_window_tokens": 32000,
+  "max_new_tokens": 512,
+  "allowed_tools": [
+    "list_files",
+    "read_file",
+    "search",
+    "patch_file",
+    "run_shell"
+  ],
+  "metadata": {
+    "category": "test-driven-behavior-bug",
+    "difficulty": "easy",
+    "expected_changed_files": [
+      "logparse/parser.py"
+    ],
+    "concepts": [
+      "parsing",
+      "quoted-values",
+      "test-driven"
+    ]
+  }
+}

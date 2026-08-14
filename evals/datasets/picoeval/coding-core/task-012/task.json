@@ -1,0 +1,44 @@
+{
+  "schema_version": "eval-v1",
+  "task_id": "coding-core-012",
+  "suite": "coding-core",
+  "prompt": "Conditional order updates are not interoperating with the ETag format used by the rest of the package: valid quoted (and weak) If-Match values are rejected, and successful updates return an inconsistent ETag representation. Make PATCH behavior conform to the package's existing ETag helpers and preserve current status-code semantics.",
+  "fixture_repo": "repo",
+  "grader_commands": [
+    {
+      "name": "pytest",
+      "argv": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "max_steps": 12,
+  "context_window_tokens": 32000,
+  "max_new_tokens": 512,
+  "allowed_tools": [
+    "list_files",
+    "read_file",
+    "search",
+    "patch_file",
+    "run_shell"
+  ],
+  "metadata": {
+    "category": "api-behavior-bug",
+    "difficulty": "hard-ish",
+    "expected_changed_files": [
+      "orderapi/api.py",
+      "orderapi/headers.py",
+      "orderapi/store.py"
+    ],
+    "concepts": [
+      "http-etag",
+      "optimistic-concurrency",
+      "api-contract"
+    ]
+  }
+}

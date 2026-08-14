@@ -1,0 +1,43 @@
+{
+  "schema_version": "eval-v1",
+  "task_id": "coding-core-009",
+  "suite": "coding-core",
+  "prompt": "The runtime configuration loader no longer accepts the section name used by the repository's current service configuration, although older configuration files should remain compatible. Restore compatibility for the shipped format without breaking legacy files or changing load_config's return shape.",
+  "fixture_repo": "repo",
+  "grader_commands": [
+    {
+      "name": "pytest",
+      "argv": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "max_steps": 8,
+  "context_window_tokens": 32000,
+  "max_new_tokens": 512,
+  "allowed_tools": [
+    "list_files",
+    "read_file",
+    "search",
+    "patch_file",
+    "run_shell"
+  ],
+  "metadata": {
+    "category": "configuration-integration-bug",
+    "difficulty": "easy",
+    "expected_changed_files": [
+      "minisvc/config.py",
+      "service.ini"
+    ],
+    "concepts": [
+      "configparser",
+      "backward-compatibility",
+      "integration"
+    ]
+  }
+}

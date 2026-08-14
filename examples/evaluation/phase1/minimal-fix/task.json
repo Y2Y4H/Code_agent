@@ -1,0 +1,37 @@
+{
+  "task_id": "calculator-add-001",
+  "suite": "coding-core",
+  "prompt": "Fix the bug in calculator.add so the existing test passes. Make the smallest reasonable change.",
+  "fixture_repo": "repo",
+  "grader_commands": [
+    {
+      "name": "pytest",
+      "argv": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "max_steps": 6,
+  "context_window_tokens": 32000,
+  "max_new_tokens": 512,
+  "allowed_tools": [
+    "list_files",
+    "read_file",
+    "search",
+    "patch_file",
+    "run_shell"
+  ],
+  "metadata": {
+    "category": "single-file-bug-fix",
+    "difficulty": "easy",
+    "expected_changed_files": [
+      "calculator.py"
+    ]
+  },
+  "schema_version": "eval-v1"
+}

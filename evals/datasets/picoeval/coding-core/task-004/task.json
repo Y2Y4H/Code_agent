@@ -1,0 +1,43 @@
+{
+  "schema_version": "eval-v1",
+  "task_id": "coding-core-004",
+  "suite": "coding-core",
+  "prompt": "Nested configuration overrides currently discard unrelated default values from the same section. Make runtime settings preserve unspecified nested defaults while still allowing explicit overrides at any depth. Do not mutate the caller's override mapping.",
+  "fixture_repo": "repo",
+  "grader_commands": [
+    {
+      "name": "pytest",
+      "argv": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "max_steps": 10,
+  "context_window_tokens": 32000,
+  "max_new_tokens": 512,
+  "allowed_tools": [
+    "list_files",
+    "read_file",
+    "search",
+    "patch_file",
+    "run_shell"
+  ],
+  "metadata": {
+    "category": "cross-file-bug-fix",
+    "difficulty": "medium",
+    "expected_changed_files": [
+      "appcfg/loader.py",
+      "appcfg/merge.py"
+    ],
+    "concepts": [
+      "deep-merge",
+      "configuration",
+      "immutability"
+    ]
+  }
+}

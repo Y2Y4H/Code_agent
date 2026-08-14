@@ -43,7 +43,6 @@ def _metadata(
         result["workspace_fingerprint"] = workspace_fingerprint
     return result
 
-
 class ToolExecutor:
     def __init__(self, agent):
         self.agent = agent

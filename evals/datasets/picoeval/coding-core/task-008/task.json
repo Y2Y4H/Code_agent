@@ -1,0 +1,42 @@
+{
+  "schema_version": "eval-v1",
+  "task_id": "coding-core-008",
+  "suite": "coding-core",
+  "prompt": "The event-history tests specify that only consecutive updates for the same entity and event kind are coalesced. A later event for the same key must remain distinct if another event occurred in between. Bring the implementation in line with the tested behavior while preserving event order.",
+  "fixture_repo": "repo",
+  "grader_commands": [
+    {
+      "name": "pytest",
+      "argv": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "max_steps": 10,
+  "context_window_tokens": 32000,
+  "max_new_tokens": 512,
+  "allowed_tools": [
+    "list_files",
+    "read_file",
+    "search",
+    "patch_file",
+    "run_shell"
+  ],
+  "metadata": {
+    "category": "test-driven-behavior-bug",
+    "difficulty": "medium",
+    "expected_changed_files": [
+      "eventlog/history.py"
+    ],
+    "concepts": [
+      "event-stream",
+      "ordering",
+      "state-transition"
+    ]
+  }
+}

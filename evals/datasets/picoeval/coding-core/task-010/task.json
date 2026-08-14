@@ -1,0 +1,43 @@
+{
+  "schema_version": "eval-v1",
+  "task_id": "coding-core-010",
+  "suite": "coding-core",
+  "prompt": "Runtime settings loaded from TOML are unexpectedly replaced by environment-layer defaults even when the corresponding environment variables are absent. Environment values should override file values only when explicitly provided. Preserve current defaults and validation behavior.",
+  "fixture_repo": "repo",
+  "grader_commands": [
+    {
+      "name": "pytest",
+      "argv": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "max_steps": 10,
+  "context_window_tokens": 32000,
+  "max_new_tokens": 512,
+  "allowed_tools": [
+    "list_files",
+    "read_file",
+    "search",
+    "patch_file",
+    "run_shell"
+  ],
+  "metadata": {
+    "category": "configuration-integration-bug",
+    "difficulty": "medium",
+    "expected_changed_files": [
+      "runtimecfg/config.py",
+      "runtime.toml"
+    ],
+    "concepts": [
+      "configuration-precedence",
+      "tomllib",
+      "environment-overlay"
+    ]
+  }
+}

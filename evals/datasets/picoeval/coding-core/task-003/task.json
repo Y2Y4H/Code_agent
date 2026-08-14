@@ -1,0 +1,42 @@
+{
+  "schema_version": "eval-v1",
+  "task_id": "coding-core-003",
+  "suite": "coding-core",
+  "prompt": "Refreshing an existing cache entry should also refresh its recency for eviction purposes. Currently a refreshed entry can still be evicted before an older untouched entry when the cache reaches capacity. Fix this while preserving TTL expiration and lookup semantics.",
+  "fixture_repo": "repo",
+  "grader_commands": [
+    {
+      "name": "pytest",
+      "argv": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "max_steps": 10,
+  "context_window_tokens": 32000,
+  "max_new_tokens": 512,
+  "allowed_tools": [
+    "list_files",
+    "read_file",
+    "search",
+    "patch_file",
+    "run_shell"
+  ],
+  "metadata": {
+    "category": "single-file-bug-fix",
+    "difficulty": "medium",
+    "expected_changed_files": [
+      "expiring_cache/cache.py"
+    ],
+    "concepts": [
+      "lru",
+      "state-transition",
+      "ttl-cache"
+    ]
+  }
+}
