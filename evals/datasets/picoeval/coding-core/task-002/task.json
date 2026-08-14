@@ -11,7 +11,9 @@
         "{python}",
         "-m",
         "pytest",
-        "-q"
+        "-q",
+        "tests/test_bytes.py",
+        "tests/test_percentage.py"
       ],
       "timeout_seconds": 60,
       "expected_exit_code": 0
@@ -36,6 +38,12 @@
     "concepts": [
       "unit-conversion",
       "boundary-condition"
-    ]
+    ],
+    "dataset_version": "picoeval-coding-core-v1.1",
+    "grader_scope": [
+      "tests/test_bytes.py",
+      "tests/test_percentage.py"
+    ],
+    "contamination_fix": "Task002 grader is scoped to metricsfmt task-owned tests so unrelated eventhub fixture failures do not affect this task."
   }
 }

@@ -1,0 +1,81 @@
+{
+  "schema_version": "picoeval-dataset-manifest-v1",
+  "dataset_version": "picoeval-coding-core-v1.1",
+  "suite_id": "coding-core",
+  "dataset_root": "evals/datasets/picoeval/coding-core",
+  "task_count": 12,
+  "parent_dataset_version": "picoeval-coding-core-v1",
+  "changes": [
+    {
+      "task_id": "coding-core-002",
+      "type": "grader-scope-fix",
+      "reason": "The previous full-suite grader included unrelated eventhub failures. Task002 is owned by the metricsfmt formatter contract, so the grader now runs only metricsfmt task-owned tests.",
+      "old_grader_argv": ["{python}", "-m", "pytest", "-q"],
+      "new_grader_argv": ["{python}", "-m", "pytest", "-q", "tests/test_bytes.py", "tests/test_percentage.py"],
+      "fixture_changed": false
+    }
+  ],
+  "tasks": [
+    {
+      "task_id": "coding-core-001",
+      "task_sha256": "8087ccc0a4bfc91a79134a7dadddfd074ca146fc15b188f51b3e17fa8767a5b6",
+      "fixture_sha256": "7409a2f8f026790a4821ea05a47f8354d5480c1bdeb2f473f45503473922c9d3"
+    },
+    {
+      "task_id": "coding-core-002",
+      "task_sha256": "0dcac01ca517ce061e6bd056d5b47eaf1f39c8554e2367b263037ef1e5b743c5",
+      "fixture_sha256": "7e0ae2e7a0c636a4b861c4f0d2f532d39dcabcf10b90489f8287f56d84867a4c",
+      "grader_argv": ["{python}", "-m", "pytest", "-q", "tests/test_bytes.py", "tests/test_percentage.py"]
+    },
+    {
+      "task_id": "coding-core-003",
+      "task_sha256": "4ed2a81ab360e3be207e28d1efbb2735c8f2cd04a3177635efb55175d884a33e",
+      "fixture_sha256": "bef3e82a51d2aa43c7ad73e94bac5d4e9e87dd10d93dfb5bcbd841f34ae33c31"
+    },
+    {
+      "task_id": "coding-core-004",
+      "task_sha256": "45423d2ba1fe26c73195c1f0aa9d6213e890e28b3c91affbb6071da22318a385",
+      "fixture_sha256": "83e5d39fb9d92c7fc589f5f678ea3bf84740ac17a6d6c1bd741a820f87fcad2f"
+    },
+    {
+      "task_id": "coding-core-005",
+      "task_sha256": "c9abd9396ee3792d0cb8e98c9e75481bb73a2d9dd4e58a5e1b33e20d6d653598",
+      "fixture_sha256": "c9fb7fc159704bf9faa219f37906f31b311237e5fef41f0d3912e3092cd3131c"
+    },
+    {
+      "task_id": "coding-core-006",
+      "task_sha256": "1c77937ee55da535a8ed548b82adb10af6108c342c23e4b9d331cd68531cb9e2",
+      "fixture_sha256": "c5f31ab8b24c4d76840d799788710898992417875c7a7a8fff814767c5999f0b"
+    },
+    {
+      "task_id": "coding-core-007",
+      "task_sha256": "7fa4aafd639fbcc95b6c902074ce2560e8c348e93ad91da63805dfe38e2f7213",
+      "fixture_sha256": "47de97e4f62d4b9b96ccded0ffc4bed1ffe29f9736f9eaa08ae8de40442dae6f"
+    },
+    {
+      "task_id": "coding-core-008",
+      "task_sha256": "1a5a32f993eddc1f16c092f596890e2691bce2bd3fb536c1b898c647e5073017",
+      "fixture_sha256": "f9cc43fcbdce055d77bf5c7241567f9a6dd6857459a9dc3a5b3b66db21384953"
+    },
+    {
+      "task_id": "coding-core-009",
+      "task_sha256": "dea20e27d7158845aa2a2bf6f2d404b089d55eecfe26df431faf678afee054ac",
+      "fixture_sha256": "08edb21cfcd3c8cd8c9476fbe31c814c4472f8a0421a476ad46b248065a041e4"
+    },
+    {
+      "task_id": "coding-core-010",
+      "task_sha256": "a234dba51e77b33074e44c9e7225b45bf6a1b3086da6604b0e1bf5ea178e2234",
+      "fixture_sha256": "24f3bf724fc909c73f10af370bad21f7eef92d3a9e923cc6afbaa3f2b4935d36"
+    },
+    {
+      "task_id": "coding-core-011",
+      "task_sha256": "556174fd891bb1c86a6948f8504e6e2d9bde48393ecf74b59303825c451496d0",
+      "fixture_sha256": "14d0730d01795bc240bc25dfae25b0587b0272c0ea154da9433dbc5fef519ad0"
+    },
+    {
+      "task_id": "coding-core-012",
+      "task_sha256": "c7b61acfcab44160b21533fe22914b51714b76baedb22f8aadfa60fbad1df903",
+      "fixture_sha256": "524b57cfc2be27c9dd462dcbf90b54492b92d50e835a61c79cef5b4efd9d77bd"
+    }
+  ]
+}

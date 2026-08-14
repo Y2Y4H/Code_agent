@@ -1,13 +1,19 @@
 # Pico Coding Core Dataset Report
 
 Dataset path: `evals/datasets/picoeval/coding-core/`
+Dataset version: `picoeval-coding-core-v1.1`
+
+Version `v1.1` fixes Task002 benchmark contamination by scoping its grader to
+the task-owned metricsfmt tests: `tests/test_bytes.py` and
+`tests/test_percentage.py`. The Task002 fixture source remains the buggy
+baseline; no old baseline artifacts were modified.
 
 Each task was validated as a buggy baseline, then with a temporary local reference fix, then restored and revalidated as the buggy baseline. The external verification used the grader command `python -m pytest -q`; unrelated host pytest plugin auto-discovery was disabled during the audit so the result reflects only the fixture.
 
 | Task ID | Category | Difficulty | Files | Tests | Baseline pytest result | Reference-fix pytest result | Expected changed files | Brief failure symptom |
 |---|---|---|---:|---:|---|---|---|---|
 | coding-core-001 | single-file-bug-fix | easy | 7 | 6 | `2 failed, 4 passed in 0.02s` | `6 passed in 0.01s` | `retrykit/retry.py` | The first generated retry delay is multiplied too early, shifting the whole schedule. |
-| coding-core-002 | single-file-bug-fix | easy | 7 | 6 | `2 failed, 4 passed in 0.01s` | `6 passed in 0.01s` | `metricsfmt/formatting.py` | Exact powers of 1024 fail to advance to the next binary unit. |
+| coding-core-002 | single-file-bug-fix | easy | 7 | 6 | `2 failed, 4 passed in 0.10s` using scoped metricsfmt grader | `6 passed in 0.03s` using scoped metricsfmt grader | `metricsfmt/formatting.py` | Exact powers of 1024 fail to advance to the next binary unit. |
 | coding-core-003 | single-file-bug-fix | medium | 7 | 4 | `1 failed, 3 passed in 0.01s` | `4 passed in 0.01s` | `expiring_cache/cache.py` | Updating an existing key refreshes its value/TTL but not its LRU position. |
 | coding-core-004 | cross-file-bug-fix | medium | 8 | 5 | `3 failed, 2 passed in 0.01s` | `5 passed in 0.01s` | `appcfg/loader.py, appcfg/merge.py` | A shallow runtime merge replaces whole nested sections instead of combining them. |
 | coding-core-005 | cross-file-bug-fix | hard-ish | 9 | 6 | `4 failed, 2 passed in 0.02s` | `6 passed in 0.01s` | `picoplugins/catalog.py, picoplugins/resolver.py, picoplugins/names.py` | Alias metadata mixes normalized keys with non-normalized targets and collision checks. |
