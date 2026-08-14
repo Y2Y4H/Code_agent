@@ -304,6 +304,7 @@ def build_agent(args):
     feature_flags = {
         "skills": not bool(getattr(args, "disable_skills", False)),
         "mcp": not bool(getattr(args, "disable_mcp", False)),
+        "verification_guard": bool(getattr(args, "verification_guard", False)),
     }
     session_id = args.resume
     if session_id == "latest":
@@ -368,6 +369,7 @@ def build_arg_parser():
     parser.add_argument("--resume", default=None, help="Session id to resume or 'latest'.")
     parser.add_argument("--disable-skills", action="store_true", help="Disable project Agent Skill discovery and activation.")
     parser.add_argument("--disable-mcp", action="store_true", help="Disable MCP server discovery and external capabilities.")
+    parser.add_argument("--verification-guard", action="store_true", help="Require successful verification after the latest workspace mutation before accepting Final.")
     parser.add_argument("--approval", choices=("ask", "auto", "never"), default="ask", help="Approval policy for risky tools.")
     parser.add_argument(
         "--secret-env-name",

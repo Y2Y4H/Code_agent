@@ -41,6 +41,7 @@ DEFAULT_FEATURE_FLAGS = {
     "skills": True,
     "mcp": True,
     "prompt_cache": True,
+    "verification_guard": False,
 }
 DURABLE_MEMORY_INTENT_PATTERN = re.compile(r"(?i)\b(capture|remember|save|store|persist|note)\b")
 DURABLE_MEMORY_INTENT_ZH_PATTERN = re.compile(r"(记住|保存|记录|沉淀|长期记忆|持久记忆)")

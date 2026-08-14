@@ -43,6 +43,34 @@ def _metadata(
         result["workspace_fingerprint"] = workspace_fingerprint
     return result
 
+
+def _run_shell_exit_code(content):
+    match = re.search(r"exit_code:\s*(-?\d+)", str(content or ""))
+    return int(match.group(1)) if match else None
+
+
+def _record_task_verification_state(agent, name, args, metadata):
+    task_state = getattr(agent, "current_task_state", None)
+    if task_state is None:
+        return
+
+    workspace_changed = bool(metadata.get("workspace_changed"))
+    affected_paths = tuple(str(item) for item in (metadata.get("affected_paths") or ()))
+    purpose = str(metadata.get("shell_purpose") or "").strip().lower()
+
+    if name == "run_shell" and purpose == "verify":
+        task_state.record_verification(
+            command=str((args or {}).get("command", "")),
+            exit_code=metadata.get("shell_exit_code"),
+        )
+        if workspace_changed:
+            task_state.record_mutation(affected_paths)
+        return
+
+    if workspace_changed:
+        task_state.record_mutation(affected_paths)
+
+
 class ToolExecutor:
     def __init__(self, agent):
         self.agent = agent
@@ -164,9 +192,12 @@ class ToolExecutor:
             workspace_changed = bool(affected_paths)
             tool_status = "ok"
             tool_error_code = ""
+            shell_purpose = ""
+            shell_exit_code = None
             if name == "run_shell":
-                match = re.search(r"exit_code:\s*(-?\d+)", content)
-                exit_code = int(match.group(1)) if match else 0
+                shell_purpose = str(args.get("purpose", "inspect")).strip().lower()
+                shell_exit_code = _run_shell_exit_code(content)
+                exit_code = 0 if shell_exit_code is None else shell_exit_code
                 if exit_code != 0 and workspace_changed:
                     tool_status = "partial_success"
                     tool_error_code = "tool_partial_success"
@@ -186,6 +217,17 @@ class ToolExecutor:
                 capability_source=capability_source,
                 capability_effect=capability_effect,
             )
+            if name == "run_shell":
+                metadata.update({
+                    "shell_purpose": shell_purpose,
+                    "shell_exit_code": shell_exit_code,
+                })
+                if shell_purpose == "verify":
+                    metadata.update({
+                        "verification_exit_code": shell_exit_code,
+                        "verification_success": shell_exit_code == 0,
+                    })
+            _record_task_verification_state(agent, name, args, metadata)
             return finish(ToolExecutionResult(content=content, metadata=metadata))
         except Exception as exc:
             after_snapshot = agent.capture_workspace_snapshot() if track_workspace else before_snapshot
@@ -206,4 +248,16 @@ class ToolExecutor:
                 capability_source=capability_source,
                 capability_effect=capability_effect,
             )
+            if name == "run_shell":
+                shell_purpose = str(args.get("purpose", "inspect")).strip().lower()
+                metadata.update({
+                    "shell_purpose": shell_purpose,
+                    "shell_exit_code": None,
+                })
+                if shell_purpose == "verify":
+                    metadata.update({
+                        "verification_exit_code": None,
+                        "verification_success": False,
+                    })
+            _record_task_verification_state(agent, name, args, metadata)
             return finish(ToolExecutionResult(content=f"error: tool {name} failed: {exc}", metadata=metadata))

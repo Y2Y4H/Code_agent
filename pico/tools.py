@@ -18,6 +18,7 @@ from .workspace import IGNORED_PATH_NAMES
 JsonSchema = dict[str, Any]
 ToolRunner = Callable[[dict[str, Any]], str]
 UnboundToolRunner = Callable[[Any, dict[str, Any]], str]
+RUN_SHELL_PURPOSES = ("inspect", "verify", "modify")
 
 
 @dataclass(frozen=True)
@@ -238,6 +239,10 @@ def validate_tool(context, name, args):
     if name == "run_shell":
         if not args["command"].strip():
             raise ValueError("command must not be empty")
+        purpose = str(args.get("purpose", "inspect")).strip().lower()
+        if purpose not in RUN_SHELL_PURPOSES:
+            raise ValueError(f"purpose must be one of: {', '.join(RUN_SHELL_PURPOSES)}")
+        args["purpose"] = purpose
         return args
 
     if name == "write_file":
@@ -428,18 +433,19 @@ _define(
 )
 _define(
     "run_shell",
-    description="Run a shell command in the repo root.",
+    description="Run a shell command in the repo root. Set purpose to inspect, verify, or modify.",
     parameters=_object_schema(
         {
             "command": {"type": "string", "minLength": 1},
             "timeout": {"type": "integer", "minimum": 1, "maximum": 120, "default": 20},
+            "purpose": {"type": "string", "enum": list(RUN_SHELL_PURPOSES), "default": "inspect"},
         },
         required=("command",),
     ),
     risky=True,
     runner=tool_run_shell,
-    example='<tool>{"name":"run_shell","args":{"command":"python -m pytest -q","timeout":20}}</tool>',
-    display_schema={"command": "str", "timeout": "int=20"},
+    example='<tool>{"name":"run_shell","args":{"command":"python -m pytest -q","timeout":20,"purpose":"verify"}}</tool>',
+    display_schema={"command": "str", "timeout": "int=20", "purpose": "inspect|verify|modify='inspect'"},
 )
 _define(
     "write_file",

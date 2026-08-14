@@ -37,6 +37,15 @@ class TaskState:
     final_answer: str = ""
     checkpoint_id: str = ""
     resume_status: str = ""
+    event_seq: int = 0
+    last_mutation_seq: int = 0
+    last_mutation_paths: tuple[str, ...] = ()
+    last_verification_seq: int = 0
+    last_verification_command: str = ""
+    last_verification_exit_code: int | None = None
+    verified_mutation_seq: int = 0
+    final_blocked_count: int = 0
+    last_final_blocked_reason: str = ""
 
     @classmethod
     def create(cls, task_id, user_request, run_id=""):
@@ -58,6 +67,19 @@ class TaskState:
             final_answer=str(data.get("final_answer", "")),
             checkpoint_id=str(data.get("checkpoint_id", "")),
             resume_status=str(data.get("resume_status", "")),
+            event_seq=int(data.get("event_seq", 0)),
+            last_mutation_seq=int(data.get("last_mutation_seq", 0)),
+            last_mutation_paths=tuple(str(item) for item in (data.get("last_mutation_paths") or ())),
+            last_verification_seq=int(data.get("last_verification_seq", 0)),
+            last_verification_command=str(data.get("last_verification_command", "")),
+            last_verification_exit_code=(
+                None
+                if data.get("last_verification_exit_code") is None
+                else int(data.get("last_verification_exit_code"))
+            ),
+            verified_mutation_seq=int(data.get("verified_mutation_seq", 0)),
+            final_blocked_count=int(data.get("final_blocked_count", 0)),
+            last_final_blocked_reason=str(data.get("last_final_blocked_reason", "")),
         )
 
     def record_attempt(self):
@@ -94,6 +116,29 @@ class TaskState:
         self.final_answer = str(final_answer)
         return self
 
+    def record_mutation(self, paths=()):
+        self.event_seq += 1
+        self.last_mutation_seq = self.event_seq
+        self.last_mutation_paths = tuple(str(path) for path in (paths or ()) if str(path))
+        return self
+
+    def record_verification(self, command="", exit_code=None):
+        self.event_seq += 1
+        self.last_verification_seq = self.event_seq
+        self.last_verification_command = str(command or "")
+        self.last_verification_exit_code = None if exit_code is None else int(exit_code)
+        if self.last_verification_exit_code == 0:
+            self.verified_mutation_seq = self.last_mutation_seq
+        return self
+
+    def verification_is_current(self):
+        return self.last_mutation_seq == 0 or self.verified_mutation_seq >= self.last_mutation_seq
+
+    def block_final(self, reason=""):
+        self.final_blocked_count += 1
+        self.last_final_blocked_reason = str(reason or "")
+        return self
+
     def to_dict(self):
         return {
             "run_id": self.run_id,
@@ -107,4 +152,13 @@ class TaskState:
             "final_answer": self.final_answer,
             "checkpoint_id": self.checkpoint_id,
             "resume_status": self.resume_status,
+            "event_seq": self.event_seq,
+            "last_mutation_seq": self.last_mutation_seq,
+            "last_mutation_paths": list(self.last_mutation_paths),
+            "last_verification_seq": self.last_verification_seq,
+            "last_verification_command": self.last_verification_command,
+            "last_verification_exit_code": self.last_verification_exit_code,
+            "verified_mutation_seq": self.verified_mutation_seq,
+            "final_blocked_count": self.final_blocked_count,
+            "last_final_blocked_reason": self.last_final_blocked_reason,
         }

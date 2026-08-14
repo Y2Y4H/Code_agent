@@ -141,16 +141,30 @@ def _result_preview(value, limit=260):
 
 def _verification_command(args):
     args = dict(args or {})
-    if str(args.get("purpose", "")).strip().lower() == "verify":
-        return True
     command = str(args.get("command", ""))
     return any(re.search(pattern, command, re.IGNORECASE) for pattern in _VERIFY_PATTERNS)
 
 
-def _shell_exit_code(event):
+def _shell_purpose(event):
+    purpose = str(event.get("shell_purpose") or "").strip().lower()
+    if purpose:
+        return purpose
     args = dict(event.get("args") or {})
-    if str(args.get("purpose", "")).strip().lower() != "verify" and not _verification_command(args):
+    return str(args.get("purpose", "")).strip().lower()
+
+
+def _verification_event(event):
+    purpose = _shell_purpose(event)
+    if purpose:
+        return purpose == "verify"
+    return _verification_command(dict(event.get("args") or {}))
+
+
+def _shell_exit_code(event):
+    if not _verification_event(event):
         return None
+    if "shell_exit_code" in event and event.get("shell_exit_code") is not None:
+        return int(event.get("shell_exit_code"))
     result = str(event.get("result", ""))
     match = re.search(r"(?mi)^exit_code:\s*(-?\d+)\s*$", result)
     if match:
@@ -239,7 +253,7 @@ def analyze_trial(trial_dir):
                 read_paths.append(path.replace("\\", "/"))
         if name == "search" and str(args.get("path", ".")).strip() in {"", "."}:
             broad_search_calls += 1
-        if name == "run_shell" and _verification_command(args):
+        if name == "run_shell" and _verification_event(event):
             verification_events.append(event)
         workspace_changed = workspace_changed or bool(event.get("workspace_changed"))
         trajectory.append(

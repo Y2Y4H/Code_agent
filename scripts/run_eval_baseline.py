@@ -204,6 +204,7 @@ def build_parser():
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--approval-policy", choices=("ask", "auto", "never"), default="auto")
     parser.add_argument("--strict-model-output", action="store_true")
+    parser.add_argument("--verification-guard", action="store_true")
     return parser
 
 
@@ -261,6 +262,9 @@ def main():
         "extra_body": config.get("extra_body", {}),
         "approval_policy": args.approval_policy,
         "strict_model_output": bool(args.strict_model_output),
+        "feature_flags": {
+            "verification_guard": bool(args.verification_guard),
+        },
     }
     (experiment_dir / "experiment.json").write_text(
         json.dumps(safe_experiment, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
@@ -276,6 +280,7 @@ def main():
         output_root=experiment_dir / "trials",
         approval_policy=args.approval_policy,
         strict_model_output=args.strict_model_output,
+        feature_flags={"verification_guard": bool(args.verification_guard)},
         overwrite=args.overwrite,
     )
     suite_runner = EvalSuiteRunner(runner, experiment_dir)

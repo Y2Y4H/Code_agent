@@ -9,7 +9,7 @@ from .checkpoint import (
     CHECKPOINT_WORKSPACE_MISMATCH_STATUS,
 )
 from .task_state import TaskState
-from .decisions import FinalDecision, RetryDecision, ToolDecision
+from .decisions import FinalDecision, RetryDecision, ToolDecision, retry_notice
 from .model_types import ModelRequest, ModelResponse
 from .providers.accumulator import IncompleteModelResponseError, ModelStreamError
 from .tool_journal import ToolCallJournal
@@ -283,6 +283,32 @@ class AgentLoop:
             if not isinstance(decision, FinalDecision):
                 raise RuntimeError(f"unsupported agent decision: {type(decision).__name__}")
             final = decision.text.strip()
+            if agent.feature_enabled("verification_guard") and not task_state.verification_is_current():
+                paths = ", ".join(task_state.last_mutation_paths) or "(unknown paths)"
+                reason = (
+                    "latest workspace mutation has no newer successful verification "
+                    f"(last_mutation_seq={task_state.last_mutation_seq}, "
+                    f"verified_mutation_seq={task_state.verified_mutation_seq}, paths={paths})"
+                )
+                blocked = retry_notice("final_blocked", reason)
+                task_state.block_final(reason)
+                agent.record({"role": "assistant", "content": blocked.message, "created_at": now()})
+                agent.emit_trace(
+                    task_state,
+                    "final_blocked",
+                    {
+                        "reason": reason,
+                        "last_mutation_seq": task_state.last_mutation_seq,
+                        "last_mutation_paths": list(task_state.last_mutation_paths),
+                        "last_verification_seq": task_state.last_verification_seq,
+                        "last_verification_command": task_state.last_verification_command,
+                        "last_verification_exit_code": task_state.last_verification_exit_code,
+                        "verified_mutation_seq": task_state.verified_mutation_seq,
+                        "final_blocked_count": task_state.final_blocked_count,
+                    },
+                )
+                agent.run_store.write_task_state(task_state)
+                continue
             agent.record({"role": "assistant", "content": final, "created_at": now()})
             task_state.finish_success(final)
             agent.promote_durable_memory(user_message, final)
